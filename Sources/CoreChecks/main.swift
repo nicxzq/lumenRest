@@ -1,0 +1,490 @@
+import Foundation
+import LumenCore
+
+var totalChecks = 0
+var failedChecks = 0
+
+func check(_ condition: @autoclosure () -> Bool, _ message: String, file: String = #fileID, line: Int = #line) {
+    totalChecks += 1
+    if !condition() {
+        failedChecks += 1
+        print("[FAIL] \(file):\(line) — \(message)")
+    }
+}
+
+func checkApprox(_ actual: Double, _ expected: Double, tol: Double = 0.01, _ message: String, file: String = #fileID, line: Int = #line) {
+    check(abs(actual - expected) <= tol, "\(message) (actual=\(actual), expected=\(expected), tol=\(tol))", file: file, line: line)
+}
+
+func makeDate(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int = 0, calendar: Calendar) -> Date {
+    var comps = DateComponents()
+    comps.year = year
+    comps.month = month
+    comps.day = day
+    comps.hour = hour
+    comps.minute = minute
+    comps.second = second
+    return calendar.date(from: comps)!
+}
+
+func makeCalendar() -> Calendar {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+    return cal
+}
+
+// MARK: - 1. EyeShieldModel Tests
+
+func testEyeShieldModel() {
+    let cal = makeCalendar()
+    let noon = makeDate(year: 2026, month: 12, day: 17, hour: 12, minute: 0, calendar: cal)
+
+    // 1a. Manual mode clamping (1900K-6500K, >=0.35 brightness)
+    var model = EyeShieldModel(config: EyeShieldConfig(
+        isEnabled: true,
+        mode: .manual(kelvin: 1200, brightness: 0.10),
+        darkRoomCouplingEnabled: false
+    ))
+    let lowOut = model.evaluate(at: noon, calendar: cal)
+    check(lowOut.kelvin == 1900, "Kelvin should clamp to min 1900K")
+    checkApprox(lowOut.brightness, 0.35, "Brightness should clamp to min 0.35")
+    check(lowOut.active == true && lowOut.suppressedReason == nil, "Manual mode should be active")
+
+    model.config.mode = .manual(kelvin: 9000, brightness: 1.50)
+    let highOut = model.evaluate(at: noon, calendar: cal)
+    check(highOut.kelvin == 6500, "Kelvin should clamp to max 6500K")
+    checkApprox(highOut.brightness, 1.0, "Brightness should clamp to max 1.0")
+
+    // 1b. Disabled & suppressed states
+    model.config.isEnabled = false
+    let disabledOut = model.evaluate(at: noon, calendar: cal)
+    check(!disabledOut.active && disabledOut.kelvin == 6500 && disabledOut.brightness == 1.0, "Disabled returns neutral")
+
+    model.config.isEnabled = true
+    let suppressedOut = model.evaluate(at: noon, calendar: cal, suppressedReason: "com.adobe.Photoshop")
+    check(!suppressedOut.active && suppressedOut.suppressedReason == "com.adobe.Photoshop", "Suppressed returns neutral with reason")
+
+    // 1c. Scheduled mode (21:00 -> 07:00 overnight wrap, 60m transition)
+    let schedModel = EyeShieldModel(config: EyeShieldConfig(
+        isEnabled: true,
+        mode: .scheduled(
+            dayKelvin: 6500,
+            dayBrightness: 1.0,
+            nightKelvin: 2700,
+            nightBrightness: 0.80,
+            nightStartMinute: 21 * 60,
+            nightEndMinute: 7 * 60,
+            transitionMinutes: 60
+        ),
+        darkRoomCouplingEnabled: false
+    ))
+    let sDay = schedModel.evaluate(at: makeDate(year: 2026, month: 12, day: 17, hour: 15, minute: 0, calendar: cal), calendar: cal)
+    let sMidIn = schedModel.evaluate(at: makeDate(year: 2026, month: 12, day: 17, hour: 21, minute: 30, calendar: cal), calendar: cal)
+    let sNight = schedModel.evaluate(at: makeDate(year: 2026, month: 12, day: 18, hour: 2, minute: 0, calendar: cal), calendar: cal)
+    let sMidOut = schedModel.evaluate(at: makeDate(year: 2026, month: 12, day: 18, hour: 6, minute: 30, calendar: cal), calendar: cal)
+    let sMorning = schedModel.evaluate(at: makeDate(year: 2026, month: 12, day: 18, hour: 7, minute: 30, calendar: cal), calendar: cal)
+
+    check(sDay.kelvin == 6500, "Scheduled daytime should be 6500K")
+    check(sMidIn.kelvin == 4600, "Scheduled ramp-in midpoint should be 4600K (got \(sMidIn.kelvin))")
+    check(sNight.kelvin == 2700, "Scheduled overnight 02:00 should be 2700K")
+    check(sMidOut.kelvin == 4600, "Scheduled ramp-out midpoint should be 4600K (got \(sMidOut.kelvin))")
+    check(sMorning.kelvin == 6500, "Scheduled 07:30 should return to 6500K")
+
+    // 1d. Wake-up anchor mode (wake 07:00, awake 16h -> bedtime 23:00, 2h pre-bedtime transition 21:00-23:00)
+    let anchorModel = EyeShieldModel(config: EyeShieldConfig(
+        isEnabled: true,
+        mode: .wakeUpAnchor(
+            wakeUpMinute: 7 * 60,
+            awakeHours: 16.0,
+            transitionHours: 2.0,
+            dayKelvin: 6500,
+            dayBrightness: 1.0,
+            nightKelvin: 2700,
+            nightBrightness: 0.85
+        ),
+        darkRoomCouplingEnabled: true,
+        darkRoomCouplingThresholdKelvin: 4500,
+        darkRoomMaxBrightnessReduction: 0.45
+    ))
+    let aDay = anchorModel.evaluate(at: makeDate(year: 2026, month: 12, day: 17, hour: 14, minute: 0, calendar: cal), calendar: cal)
+    let aRampStart = anchorModel.evaluate(at: makeDate(year: 2026, month: 12, day: 17, hour: 21, minute: 0, calendar: cal), calendar: cal)
+    let aRampMid = anchorModel.evaluate(at: makeDate(year: 2026, month: 12, day: 17, hour: 22, minute: 0, calendar: cal), calendar: cal)
+    let aBedtime = anchorModel.evaluate(at: makeDate(year: 2026, month: 12, day: 17, hour: 23, minute: 0, calendar: cal), calendar: cal)
+    let aSleep = anchorModel.evaluate(at: makeDate(year: 2026, month: 12, day: 18, hour: 3, minute: 0, calendar: cal), calendar: cal)
+    let aWake = anchorModel.evaluate(at: makeDate(year: 2026, month: 12, day: 18, hour: 7, minute: 0, calendar: cal), calendar: cal)
+
+    check(aDay.kelvin == 6500 && aDay.brightness == 1.0, "WakeUpAnchor daytime is 6500K / 1.0")
+    check(aRampStart.kelvin == 6500, "WakeUpAnchor at 21:00 starts ramp at 6500K")
+    check(aRampMid.kelvin == 4600, "WakeUpAnchor at 22:00 midpoint is 4600K")
+    check(aBedtime.kelvin == 2700, "WakeUpAnchor at 23:00 reaches 2700K")
+    check(aBedtime.brightness < 0.85 && aBedtime.brightness >= 0.35, "Dark-room dual-low coupling lowers brightness below 0.85 while >= 0.35 (got \(aBedtime.brightness))")
+    check(aSleep.kelvin == 2700, "WakeUpAnchor at 03:00 stays 2700K")
+    check(aWake.kelvin == 6500, "WakeUpAnchor at 07:00 resets to 6500K")
+
+    // 1e. Dark-room coupling never drops below 0.35 floor even at 1900K
+    let extremeDark = EyeShieldModel(config: EyeShieldConfig(
+        isEnabled: true,
+        mode: .manual(kelvin: 1900, brightness: 0.90),
+        darkRoomCouplingEnabled: true,
+        darkRoomCouplingThresholdKelvin: 4500,
+        darkRoomMaxBrightnessReduction: 0.80
+    ))
+    let extremeOut = extremeDark.evaluate(at: noon, calendar: cal)
+    check(extremeOut.brightness >= 0.35, "Dark-room coupling must respect >= 0.35 floor (got \(extremeOut.brightness))")
+
+    // 1f. Kelvin to RGB sanity
+    let rgb6500 = EyeShieldModel.kelvinToRGB(kelvin: 6500)
+    checkApprox(rgb6500.r, 1.0, "6500K R")
+    checkApprox(rgb6500.g, 1.0, "6500K G")
+    checkApprox(rgb6500.b, 1.0, "6500K B")
+    let rgb2700 = EyeShieldModel.kelvinToRGB(kelvin: 2700)
+    check(rgb2700.r == 1.0 && rgb2700.g < rgb2700.r && rgb2700.b < rgb2700.g, "2700K should be warm (r > g > b)")
+}
+
+// MARK: - 2. FocusEngine Rhythms, PreBreak, OnBreak & Blink Tests
+
+func testFocusEngineRhythmsAndBlink() {
+    let cal = makeCalendar()
+    let clock = ManualClock(currentDate: makeDate(year: 2026, month: 12, day: 17, hour: 9, minute: 0, calendar: cal), calendar: cal)
+    let engine = FocusEngine(clock: clock, preset: .twentyTwentyTwenty)
+
+    check(engine.phase == .idleWaitingFirstActivity, "Initial phase should wait for first activity")
+
+    // First activity activates focusing
+    engine.tick(idleSeconds: 0)
+    check(engine.phase == .focusing, "First activity transitions to focusing")
+    check(engine.stats.currentDay.firstActivityTimestamp != nil, "First activity timestamp recorded")
+
+    // Advance 8m (480s) -> blink prompt triggers for 2s
+    clock.advance(by: 480)
+    engine.tick(idleSeconds: 0)
+    check(engine.isBlinkPromptActive == true, "Blink micro-prompt should activate at 8m")
+    check(engine.stats.currentDay.blinkPromptsShown == 1, "Blink prompt count should be 1")
+
+    clock.advance(by: 2)
+    engine.tick(idleSeconds: 0)
+    check(engine.isBlinkPromptActive == false, "Blink micro-prompt should deactivate after 2s")
+
+    // Advance remaining 718s to reach 1200s (20m) -> preBreak(10s)
+    clock.advance(by: 718)
+    engine.tick(idleSeconds: 0)
+    if case .preBreak(let kind, let rem, let pres) = engine.phase {
+        check(kind == .short && rem == 10.0 && pres == .fullOverlay, "Should enter 10s short preBreak")
+    } else {
+        check(false, "Expected preBreak after 20m focus, got \(engine.phase)")
+    }
+
+    // Complete 10s preBreak -> enters 20s onBreak
+    clock.advance(by: 10)
+    engine.tick(idleSeconds: 0)
+    if case .onBreak(let kind, let rem, let total, _, _) = engine.phase {
+        check(kind == .short && rem == 20.0 && total == 20.0, "Should enter 20s short onBreak")
+    } else {
+        check(false, "Expected onBreak after preBreak, got \(engine.phase)")
+    }
+
+    // Complete 20s onBreak -> back to focusing, completedBreaks == 1
+    clock.advance(by: 20)
+    engine.tick(idleSeconds: 20)
+    check(engine.phase == .focusing, "Should return to focusing after break")
+    check(engine.stats.currentDay.completedBreaks == 1, "Completed breaks should be 1")
+    checkApprox(engine.focusElapsedSeconds, 0.0, "Focus elapsed resets after break")
+
+    // Pomodoro 4-round cycle -> 4th round triggers 15m (900s) long break
+    engine.setPreset(.pomodoro)
+    for round in 1...4 {
+        clock.advance(by: 1500)
+        engine.tick(idleSeconds: 0)
+        clock.advance(by: 10)
+        engine.tick(idleSeconds: 0)
+        if case .onBreak(let kind, let rem, _, _, _) = engine.phase {
+            if round < 4 {
+                check(kind == .short && rem == 300, "Pomodoro round \(round) should be 5m short break")
+            } else {
+                check(kind == .long && rem == 900, "Pomodoro round 4 should be 15m long break")
+            }
+            clock.advance(by: rem)
+            engine.tick(idleSeconds: rem)
+        } else {
+            check(false, "Pomodoro round \(round) expected onBreak, got \(engine.phase)")
+        }
+    }
+    check(engine.completedRoundsInCycle == 0, "Cycle resets after long break")
+
+    // Deep work & Custom presets check
+    check(RhythmPreset.deepWork.focusSeconds == 3000 && RhythmPreset.deepWork.shortBreakSeconds == 600, "DeepWork is 50m/10m")
+    let custom = RhythmPreset.custom(focusSeconds: 45, shortBreakSeconds: 15, longBreakSeconds: 30, roundsBeforeLongBreak: 2)
+    check(custom.focusSeconds == 45 && custom.duration(for: .short) == 15 && custom.duration(for: .long) == 30, "Custom preset durations")
+}
+
+// MARK: - 3. Dual-Threshold Idle, T2 >= BreakDuration, Lock/Sleep & onBreak Anti-Deadlock
+
+func testDualThresholdIdleAndOnBreakSafety() {
+    let cal = makeCalendar()
+    let clock = ManualClock(currentDate: makeDate(year: 2026, month: 12, day: 17, hour: 10, minute: 0, calendar: cal), calendar: cal)
+    let engine = FocusEngine(clock: clock, preset: .twentyTwentyTwenty)
+
+    engine.tick(idleSeconds: 0) // enter focusing
+    clock.advance(by: 300)
+    engine.tick(idleSeconds: 0) // 300s focused
+    checkApprox(engine.focusElapsedSeconds, 300, "300s focused before away")
+
+    // Hit T1 (180s) -> awayPaused, timer frozen
+    clock.advance(by: 180)
+    engine.tick(idleSeconds: 180)
+    if case .awayPaused = engine.phase {
+        check(true, "Entered awayPaused at T1")
+    } else {
+        check(false, "Expected awayPaused at T1, got \(engine.phase)")
+    }
+    checkApprox(engine.focusElapsedSeconds, 300, "focusElapsed frozen on T1 entry")
+
+    // Stay away 120s more (total idle 300s < T2 600s) -> still frozen
+    clock.advance(by: 120)
+    engine.tick(idleSeconds: 300)
+    checkApprox(engine.focusElapsedSeconds, 300, "focusElapsed remains frozen during awayPaused")
+    checkApprox(engine.stats.currentDay.totalFocusSeconds, 300, "totalFocusSeconds does not advance while away")
+
+    // User returns -> immediately resumes focusing from exact 300s
+    clock.advance(by: 1)
+    engine.tick(idleSeconds: 0)
+    check(engine.phase == .focusing, "Resumes focusing immediately on activity")
+    checkApprox(engine.focusElapsedSeconds, 300, "Resumes from exact frozen 300s")
+
+    // Advance 60s -> 360s focused
+    clock.advance(by: 60)
+    engine.tick(idleSeconds: 0)
+    checkApprox(engine.focusElapsedSeconds, 360, "Advances to 360s after resume")
+
+    // Hit T2 (600s) -> natural break, round reset, daily stats preserved
+    clock.advance(by: 600)
+    engine.tick(idleSeconds: 600)
+    check(engine.phase == .idleWaitingFirstActivity, "T2 transitions to idleWaitingFirstActivity")
+    checkApprox(engine.focusElapsedSeconds, 0, "T2 resets current round focusElapsed")
+    check(engine.stats.currentDay.naturalBreaks == 1, "T2 increments naturalBreaks")
+    checkApprox(engine.stats.currentDay.totalFocusSeconds, 360, "T2 preserves daily totalFocusSeconds")
+
+    // System lock/sleep -> natural break, round reset, daily stats preserved
+    engine.tick(idleSeconds: 0) // resume focusing
+    clock.advance(by: 100)
+    engine.tick(idleSeconds: 0)
+    engine.handleSystemLockOrSleep()
+    check(engine.stats.currentDay.naturalBreaks == 2, "Lock/sleep increments naturalBreaks")
+    checkApprox(engine.focusElapsedSeconds, 0, "Lock/sleep resets round focusElapsed")
+    checkApprox(engine.stats.currentDay.totalFocusSeconds, 460, "Lock/sleep preserves daily totalFocusSeconds")
+
+    // T2 >= preset break duration invariant (Pomodoro long break = 900s > default T2 600s)
+    engine.setPreset(.pomodoro)
+    checkApprox(engine.effectiveLongIdleThresholdSeconds, 900, "Effective T2 must be >= Pomodoro 15m long break")
+    engine.tick(idleSeconds: 0)
+    clock.advance(by: 120)
+    engine.tick(idleSeconds: 0)
+    clock.advance(by: 700)
+    engine.tick(idleSeconds: 700)
+    if case .awayPaused = engine.phase {
+        check(true, "700s idle under Pomodoro stays awayPaused because effective T2 is 900s")
+    } else {
+        check(false, "Expected awayPaused at 700s under Pomodoro, got \(engine.phase)")
+    }
+    clock.advance(by: 200)
+    engine.tick(idleSeconds: 900)
+    check(engine.stats.currentDay.naturalBreaks == 3, "900s idle triggers natural break under Pomodoro")
+
+    // CRITICAL BOUNDARY: onBreak suspends idle detection (anti-deadlock)
+    engine.tick(idleSeconds: 0)
+    engine.startBreakNow(kind: .long) // 900s break
+    let naturalBefore = engine.stats.currentDay.naturalBreaks
+    let completedBefore = engine.stats.currentDay.completedBreaks
+
+    // Simulate user not touching mouse/keyboard for entire 900s break (idle climbs to 1200s > T1 & T2)
+    clock.advance(by: 450)
+    engine.tick(idleSeconds: 1200)
+    if case .onBreak(let kind, let rem, _, _, _) = engine.phase {
+        check(kind == .long && rem == 450, "onBreak must NOT be interrupted by idleSeconds > T2")
+    } else {
+        check(false, "onBreak was wrongly interrupted by idle: \(engine.phase)")
+    }
+    clock.advance(by: 450)
+    engine.tick(idleSeconds: 1650)
+    check(engine.phase == .focusing, "onBreak completes normally")
+    check(engine.stats.currentDay.completedBreaks == completedBefore + 1, "completedBreaks incremented after hands-off break")
+    check(engine.stats.currentDay.naturalBreaks == naturalBefore, "naturalBreaks NOT incremented during onBreak")
+}
+
+// MARK: - 4. BreakArbiter Pure & Integrated Tests
+
+func testBreakArbiter() {
+    let cfg = ArbiterConfig()
+
+    // 4a. Meeting active suspends even if deferral cap reached
+    let dMeeting = BreakArbiter.evaluate(
+        snapshot: SensorSnapshot(isInMeeting: true),
+        state: ArbiterState(totalDeferredSeconds: 9999),
+        config: cfg
+    )
+    check(dMeeting == .suspendForMeeting, "Active meeting must always suspend break")
+
+    // 4b. Post-meeting 60s cooldown
+    let dCooldown = BreakArbiter.evaluate(
+        snapshot: SensorSnapshot(isInMeeting: false, secondsSinceMeetingEnded: 25),
+        state: ArbiterState(),
+        config: cfg
+    )
+    check(dCooldown == .cooldownAfterMeeting(remainingSeconds: 35), "Meeting cooldown should report 35s remaining")
+
+    let dAfterCooldown = BreakArbiter.evaluate(
+        snapshot: SensorSnapshot(isInMeeting: false, secondsSinceMeetingEnded: 60),
+        state: ArbiterState(),
+        config: cfg
+    )
+    check(dAfterCooldown == .allowBreak(presentation: .fullOverlay, controls: .skippable), "After 60s cooldown break is allowed")
+
+    // 4c. Typing flow grace (last 5s of preBreak, up to 30s)
+    let dTyping = BreakArbiter.evaluate(
+        snapshot: SensorSnapshot(secondsSinceLastKeystroke: 1.0),
+        state: ArbiterState(typingGraceUsedSeconds: 10, isInPreBreak: true, secondsUntilBreak: 3),
+        config: cfg
+    )
+    check(dTyping == .extendForTyping(graceRemainingSeconds: 20), "Typing in last 5s extends with 20s remaining")
+
+    let dTypingExhausted = BreakArbiter.evaluate(
+        snapshot: SensorSnapshot(secondsSinceLastKeystroke: 1.0),
+        state: ArbiterState(typingGraceUsedSeconds: 30, isInPreBreak: true, secondsUntilBreak: 3),
+        config: cfg
+    )
+    check(dTypingExhausted == .allowBreak(presentation: .fullOverlay, controls: .skippable), "After 30s typing grace exhausted, break proceeds")
+
+    // 4d. Fullscreen & whitelist app policies
+    var hudCfg = cfg
+    hudCfg.fullscreenPolicy = .cornerHUDForExcluded
+    let dHUD = BreakArbiter.evaluate(
+        snapshot: SensorSnapshot(isFullscreenApp: true, isFrontmostExcluded: true),
+        state: ArbiterState(),
+        config: hudCfg
+    )
+    check(dHUD == .allowBreak(presentation: .cornerHUD, controls: .skippable), "Excluded fullscreen app uses cornerHUD when configured")
+
+    var deferCfg = cfg
+    deferCfg.fullscreenPolicy = .deferForExcluded
+    let dDefer = BreakArbiter.evaluate(
+        snapshot: SensorSnapshot(isFullscreenApp: true, isFrontmostExcluded: true),
+        state: ArbiterState(totalDeferredSeconds: 300),
+        config: deferCfg
+    )
+    check(dDefer == .deferForFullscreenWhitelist, "Excluded fullscreen app defers when configured")
+
+    // 4e. Consecutive deferral cap (15m = 900s) forces urgentFullOverlay
+    let dCap = BreakArbiter.evaluate(
+        snapshot: SensorSnapshot(isFullscreenApp: true, isFrontmostExcluded: true, secondsSinceLastKeystroke: 0.5),
+        state: ArbiterState(totalDeferredSeconds: 900, isInPreBreak: true, secondsUntilBreak: 2),
+        config: deferCfg
+    )
+    check(dCap == .allowBreak(presentation: .urgentFullOverlay, controls: .skippable), "15m deferral cap forces urgentFullOverlay")
+
+    // 4f. Integrated meeting + 60s cooldown + typing grace + enforced 5s escape in FocusEngine
+    let cal = makeCalendar()
+    let clock = ManualClock(currentDate: makeDate(year: 2026, month: 12, day: 17, hour: 14, minute: 0, calendar: cal), calendar: cal)
+    let engine = FocusEngine(
+        clock: clock,
+        preset: .custom(focusSeconds: 60, shortBreakSeconds: 20, longBreakSeconds: nil, roundsBeforeLongBreak: nil),
+        arbiterConfig: ArbiterConfig(enforcementMode: .defaultEnforced)
+    )
+    engine.tick(idleSeconds: 0)
+    clock.advance(by: 60)
+    engine.tick(idleSeconds: 0, sensorSnapshot: SensorSnapshot(isInMeeting: true))
+    check(engine.phase == .meetingSuspended(kind: .short), "Meeting suspends break in engine")
+
+    // Meeting ends -> 60s cooldown
+    clock.advance(by: 1)
+    engine.tick(idleSeconds: 0, sensorSnapshot: SensorSnapshot(isInMeeting: false))
+    check(engine.phase == .meetingSuspended(kind: .short), "Stays suspended immediately after meeting ends (cooldown)")
+
+    clock.advance(by: 60)
+    engine.tick(idleSeconds: 0, sensorSnapshot: SensorSnapshot(isInMeeting: false))
+    if case .preBreak = engine.phase {
+        check(true, "Enters preBreak after 60s meeting cooldown")
+    } else {
+        check(false, "Expected preBreak after 60s cooldown, got \(engine.phase)")
+    }
+
+    // Advance 6s into preBreak (4s left) and type continuously for 30s -> held during grace, then breaks
+    clock.advance(by: 6)
+    engine.tick(idleSeconds: 0, sensorSnapshot: SensorSnapshot(secondsSinceLastKeystroke: 10))
+    for _ in 0..<30 {
+        clock.advance(by: 1)
+        engine.tick(idleSeconds: 0, sensorSnapshot: SensorSnapshot(secondsSinceLastKeystroke: 0.2))
+    }
+    checkApprox(engine.typingGraceUsedSeconds, 30.0, "Typing grace caps at 30s")
+
+    // Next 5s completes preBreak -> enforced onBreak
+    clock.advance(by: 5)
+    engine.tick(idleSeconds: 0, sensorSnapshot: SensorSnapshot(secondsSinceLastKeystroke: 0.2))
+    if case .onBreak(_, _, _, _, let controls) = engine.phase {
+        check(controls == .enforced(escapeHoldSeconds: 5.0), "Entered enforced break with 5s escape hold")
+    } else {
+        check(false, "Expected enforced onBreak after typing grace exhausted, got \(engine.phase)")
+    }
+
+    // Enforced mode rejects skip and <5s hold, accepts >=5s hold
+    check(engine.skipBreak() == false, "Enforced mode rejects skipBreak")
+    check(engine.emergencyEscapeBreak(heldSeconds: 4.9) == false, "Enforced mode rejects 4.9s escape hold")
+    check(engine.emergencyEscapeBreak(heldSeconds: 5.0) == true, "Enforced mode accepts 5.0s escape hold")
+    check(engine.phase == .focusing, "Returns to focusing after 5s emergency escape")
+}
+
+// MARK: - 5. Cross-Day Rollover & 30-Day History Tests
+
+func testCrossDayStatsAndJSON() {
+    let cal = makeCalendar()
+    let day1 = makeDate(year: 2026, month: 12, day: 17, hour: 23, minute: 50, calendar: cal)
+    let clock = ManualClock(currentDate: day1, calendar: cal)
+    let engine = FocusEngine(clock: clock, preset: .twentyTwentyTwenty)
+
+    engine.tick(idleSeconds: 0)
+    clock.advance(by: 300) // 23:55
+    engine.tick(idleSeconds: 0)
+    check(engine.stats.currentDay.dayKey == "2026-12-17", "Day 1 key is 2026-12-17")
+    checkApprox(engine.stats.currentDay.totalFocusSeconds, 300, "Day 1 accumulated 300s")
+
+    // Cross midnight -> 2026-12-18 00:05
+    clock.advance(by: 600)
+    engine.tick(idleSeconds: 0)
+    check(engine.stats.currentDay.dayKey == "2026-12-18", "Rolled over to 2026-12-18")
+    check(engine.stats.history.count == 1 && engine.stats.history[0].dayKey == "2026-12-17", "Day 1 archived in history")
+    checkApprox(engine.stats.history[0].totalFocusSeconds, 300, "Archived Day 1 preserved 300s")
+    checkApprox(engine.focusElapsedSeconds, 0, "Round reset on day rollover")
+
+    // 30-day history pruning
+    var store = engine.stats
+    var date = makeDate(year: 2026, month: 12, day: 18, hour: 12, minute: 0, calendar: cal)
+    for _ in 1...35 {
+        date = cal.date(byAdding: .day, value: 1, to: date)!
+        store.rolloverIfNeeded(for: date, calendar: cal)
+    }
+    check(store.history.count == 30, "History must cap at 30 days (got \(store.history.count))")
+
+    // JSON round-trip
+    do {
+        let encoded = try store.encodeJSON()
+        let decoded = try StatsStore.decodeJSON(encoded)
+        check(decoded == store, "StatsStore JSON round-trip equality")
+    } catch {
+        check(false, "StatsStore JSON round-trip threw error: \(error)")
+    }
+}
+
+// MARK: - Run All Checks
+
+testEyeShieldModel()
+testFocusEngineRhythmsAndBlink()
+testDualThresholdIdleAndOnBreakSafety()
+testBreakArbiter()
+testCrossDayStatsAndJSON()
+
+if failedChecks == 0 {
+    print("CoreChecks PASSED: \(totalChecks)/\(totalChecks) assertions passed.")
+    exit(0)
+} else {
+    print("CoreChecks FAILED: \(failedChecks)/\(totalChecks) assertions failed.")
+    exit(1)
+}
