@@ -1,5 +1,6 @@
 import Foundation
 import LumenCore
+import LumenDisplay
 
 var totalChecks = 0
 var failedChecks = 0
@@ -473,6 +474,123 @@ func testCrossDayStatsAndJSON() {
     }
 }
 
+// MARK: - Phase 2 regressions and pure display checks
+
+func testPreBreakPresentationAndEnd() {
+    let calendar = makeCalendar()
+    let date = makeDate(year: 2026, month: 12, day: 17, hour: 12, minute: 0, calendar: calendar)
+    let fullscreen = SensorSnapshot(isFullscreenApp: true, isFrontmostExcluded: true)
+    let clock = ManualClock(currentDate: date, calendar: calendar)
+    let engine = FocusEngine(
+        clock: clock, preset: .custom(focusSeconds: 60, shortBreakSeconds: 20, longBreakSeconds: nil, roundsBeforeLongBreak: nil),
+        arbiterConfig: ArbiterConfig(fullscreenPolicy: .cornerHUDForExcluded)
+    )
+
+    func enterPreBreak() {
+        engine.reset()
+        engine.tick(idleSeconds: 0)
+        clock.advance(by: 60)
+        engine.tick(idleSeconds: 0, sensorSnapshot: fullscreen)
+    }
+
+    enterPreBreak()
+    check(engine.phase == .preBreak(kind: .short, remainingSeconds: 10, presentation: .cornerHUD), "Excluded fullscreen starts corner HUD")
+    var observedPhases: [FocusPhase] = []
+    engine.onPreBreakEnded = { [weak engine] in
+        if let engine = engine { observedPhases.append(engine.phase) }
+    }
+    clock.advance(by: 6)
+    engine.tick(idleSeconds: 0, sensorSnapshot: fullscreen)
+    clock.advance(by: 1)
+    var typing = fullscreen
+    typing.secondsSinceLastKeystroke = 0.1
+    engine.tick(idleSeconds: 0, sensorSnapshot: typing)
+    check(engine.phase == .preBreak(kind: .short, remainingSeconds: 5, presentation: .cornerHUD), "Typing grace preserves corner HUD")
+    checkApprox(engine.typingGraceUsedSeconds, 1, "Typing grace was consumed")
+    check(observedPhases.isEmpty, "Countdown and typing grace keep pre-break UI visible")
+
+    engine.arbiterConfig.fullscreenPolicy = .deferForExcluded
+    engine.tick(idleSeconds: 0, sensorSnapshot: fullscreen)
+    check(observedPhases == [.focusing], "Fullscreen deferral synchronously ends pre-break")
+    engine.arbiterConfig.fullscreenPolicy = .cornerHUDForExcluded
+
+    func expectEnd(_ expected: FocusPhase, _ message: String, action: () -> Void) {
+        enterPreBreak()
+        observedPhases.removeAll()
+        action()
+        check(observedPhases == [expected], message)
+    }
+
+    expectEnd(.focusing, "Snooze synchronously ends pre-break") { _ = engine.snoozeBreak(seconds: 30) }
+    expectEnd(.focusing, "Skip synchronously ends pre-break") { _ = engine.skipBreak() }
+    expectEnd(.pausedByUser(untilMonotonic: nil), "Pause synchronously ends pre-break") { engine.pause() }
+    expectEnd(.idleWaitingFirstActivity, "Reset synchronously ends pre-break") { engine.reset() }
+    expectEnd(.focusing, "Preset reset synchronously ends pre-break") { engine.setPreset(engine.preset) }
+    expectEnd(.meetingSuspended(kind: .short), "Meeting synchronously ends pre-break") {
+        engine.tick(idleSeconds: 0, sensorSnapshot: SensorSnapshot(isInMeeting: true))
+    }
+    engine.arbiterConfig.meetingCooldownSeconds = 0
+    expectEnd(
+        .onBreak(kind: .short, remainingSeconds: 20, totalDuration: 20, presentation: .cornerHUD, controls: .skippable),
+        "Starting the break synchronously closes the pre-break UI"
+    ) {
+        clock.advance(by: 10)
+        engine.tick(idleSeconds: 0, sensorSnapshot: fullscreen)
+    }
+}
+
+func testSettingsAndDisplayMath() {
+    let settings = LumenSettings(
+        eyeShieldConfig: EyeShieldConfig(mode: .manual(kelvin: 3100, brightness: 0.72)),
+        preset: .custom(focusSeconds: 45, shortBreakSeconds: 15, longBreakSeconds: 30, roundsBeforeLongBreak: 2),
+        blinkConfig: BlinkConfig(enabled: false, intervalSeconds: 120, durationSeconds: 3),
+        idleConfig: IdleConfig(shortIdleThresholdSeconds: 90, longIdleThresholdSeconds: 300),
+        arbiterConfig: ArbiterConfig(fullscreenPolicy: .cornerHUDForExcluded, enforcementMode: .defaultEnforced),
+        excludedColorBundleIDs: ["com.example.color"],
+        excludedFullscreenBundleIDs: ["com.example.video"],
+        globalResetHotkeyEnabled: false,
+        statusBarMode: .ringOnly,
+        yieldToNightShift: true
+    )
+    let calibration = DisplayCalibrationOffset(kelvinDelta: -500, brightnessScale: 0.1)
+    do {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let decoded = try decoder.decode(LumenSettings.self, from: encoder.encode(settings))
+        check(decoded == settings, "LumenSettings JSON round-trip")
+        let partialDecoded = try decoder.decode(LumenSettings.self, from: Data("{}".utf8))
+        check(partialDecoded == LumenSettings(), "LumenSettings partial/empty JSON falls back to defaults")
+        var oldSettings = try JSONSerialization.jsonObject(with: encoder.encode(settings)) as? [String: Any] ?? [:]
+        oldSettings.removeValue(forKey: "statusBarMode")
+        oldSettings.removeValue(forKey: "yieldToNightShift")
+        let legacy = try decoder.decode(LumenSettings.self, from: JSONSerialization.data(withJSONObject: oldSettings))
+        check(legacy.statusBarMode == .ringAndCountdown, "Legacy settings default to ring and countdown")
+        check(!legacy.yieldToNightShift, "Legacy settings do not yield to Night Shift by default")
+        let uuid = UUID()
+        let calibrations = [uuid: calibration]
+        let restored = try decoder.decode([UUID: DisplayCalibrationOffset].self, from: encoder.encode(calibrations))
+        check(restored == calibrations, "Per-display calibration JSON round-trip")
+    } catch {
+        check(false, "Settings or display calibration JSON round-trip threw: \(error)")
+    }
+    let identity = GammaLUT.make(kelvin: 6500, brightness: 1)
+    check(identity.red.count == 256 && identity.green.count == 256 && identity.blue.count == 256, "LUT uses 256 samples per channel")
+    check(identity.red == identity.green && identity.green == identity.blue, "Neutral LUT shares one ramp across channels")
+    check(identity.red.first == 0 && identity.red.last == 1, "Neutral ramp spans 0 to 1")
+    checkApprox(Double(identity.red[128]), 128.0 / 255.0, tol: 0.00001, "Neutral LUT midpoint is linear")
+
+    let warmed = GammaLUT.make(kelvin: 2700, brightness: 0.9, calibration: calibration)
+    let rgb = EyeShieldModel.kelvinToRGB(kelvin: 2200)
+    check(warmed.red[255] >= Float(EyeShieldConstants.minBrightness), "Calibrated brightness never drops below the floor")
+    checkApprox(Double(warmed.red[255]), 0.35, tol: 0.00001, "Calibrated red endpoint")
+    checkApprox(Double(warmed.green[255]), rgb.g * 0.35, tol: 0.00001, "Calibrated green endpoint")
+    checkApprox(Double(warmed.blue[255]), rgb.b * 0.35, tol: 0.00001, "Calibrated blue endpoint")
+    check(warmed.red.first == 0 && warmed.green.first == 0 && warmed.blue.first == 0, "Warm LUT channels start at black")
+    check(zip(warmed.blue, warmed.blue.dropFirst()).allSatisfy { $0 <= $1 }, "Warm LUT is monotonically increasing")
+    check(DisplayCalibrationOffset(kelvinDelta: .max).adjusted(kelvin: .max, brightness: 1).kelvin == 6500,
+          "Extreme positive calibration clamps without overflow")
+}
+
 // MARK: - Run All Checks
 
 testEyeShieldModel()
@@ -480,6 +598,8 @@ testFocusEngineRhythmsAndBlink()
 testDualThresholdIdleAndOnBreakSafety()
 testBreakArbiter()
 testCrossDayStatsAndJSON()
+testPreBreakPresentationAndEnd()
+testSettingsAndDisplayMath()
 
 if failedChecks == 0 {
     print("CoreChecks PASSED: \(totalChecks)/\(totalChecks) assertions passed.")

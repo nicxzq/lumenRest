@@ -21,6 +21,9 @@ OUT_DIR=".build/${CONFIG}"
 MOD_DIR="${OUT_DIR}/modules"
 mkdir -p "$MOD_DIR"
 
+DISPLAY_FRAMEWORKS=(-framework AppKit -framework CoreGraphics -framework Carbon)
+SENSOR_FRAMEWORKS=(-framework CoreAudio -framework CoreMediaIO)
+
 echo "[build.sh] Building LumenRest (${CONFIG}, target=${TARGET})..."
 
 # 1. LumenCore (pure Swift, zero AppKit)
@@ -56,14 +59,15 @@ swiftc "${OPT_FLAGS[@]}" \
 swiftc "${OPT_FLAGS[@]}" \
   -I "$MOD_DIR" -L "$OUT_DIR" \
   -lLumenSensors -lLumenDisplay -lLumenCore \
+  "${DISPLAY_FRAMEWORKS[@]}" "${SENSOR_FRAMEWORKS[@]}" -framework QuartzCore \
   -target "$TARGET" \
   -o "${OUT_DIR}/LumenApp" \
-  Sources/LumenApp/main.swift
+  Sources/LumenApp/*.swift
 
-# 5. CoreChecks
+# 5. CoreChecks (pure checks only, including display math)
 swiftc "${OPT_FLAGS[@]}" \
   -I "$MOD_DIR" -L "$OUT_DIR" \
-  -lLumenCore \
+  -lLumenDisplay -lLumenCore "${DISPLAY_FRAMEWORKS[@]}" \
   -target "$TARGET" \
   -o "${OUT_DIR}/CoreChecks" \
   Sources/CoreChecks/main.swift

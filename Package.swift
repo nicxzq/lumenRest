@@ -8,8 +8,8 @@ let package = Package(
     ],
     products: [
         .library(name: "LumenCore", targets: ["LumenCore"]),
-        .library(name: "LumenDisplay", targets: ["LumenDisplay"]),
-        .library(name: "LumenSensors", targets: ["LumenSensors"]),
+        .library(name: "LumenDisplay", type: .static, targets: ["LumenDisplay"]),
+        .library(name: "LumenSensors", type: .static, targets: ["LumenSensors"]),
         .executable(name: "LumenApp", targets: ["LumenApp"]),
         .executable(name: "CoreChecks", targets: ["CoreChecks"]),
         .executable(name: "LumenSpike", targets: ["LumenSpike"])
@@ -21,19 +21,31 @@ let package = Package(
         ),
         .target(
             name: "LumenDisplay",
-            dependencies: ["LumenCore"]
+            dependencies: ["LumenCore"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("Carbon")
+            ]
         ),
         .target(
             name: "LumenSensors",
-            dependencies: ["LumenCore"]
+            dependencies: ["LumenCore"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("CoreMediaIO")
+            ]
         ),
         .executableTarget(
             name: "LumenApp",
-            dependencies: ["LumenCore", "LumenDisplay", "LumenSensors"]
+            dependencies: ["LumenCore", "LumenDisplay", "LumenSensors"],
+            linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("QuartzCore")]
         ),
         .executableTarget(
             name: "CoreChecks",
-            dependencies: ["LumenCore"]
+            dependencies: ["LumenCore", "LumenDisplay"]
         ),
         .executableTarget(
             name: "LumenSpike",

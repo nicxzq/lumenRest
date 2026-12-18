@@ -133,7 +133,15 @@ public final class FocusEngine {
     public var arbiterConfig: ArbiterConfig
     public var preBreakDurationSeconds: Double
 
-    public private(set) var phase: FocusPhase = .idleWaitingFirstActivity
+    /// Called synchronously after leaving pre-break, including when the break starts.
+    public var onPreBreakEnded: (() -> Void)?
+    public private(set) var phase: FocusPhase = .idleWaitingFirstActivity {
+        didSet {
+            guard case .preBreak = oldValue else { return }
+            if case .preBreak = phase { return }
+            onPreBreakEnded?()
+        }
+    }
     public private(set) var focusElapsedSeconds: Double = 0
     public private(set) var completedRoundsInCycle: Int = 0
     public private(set) var stats: StatsStore
@@ -283,7 +291,7 @@ public final class FocusEngine {
                 )
             }
 
-        case .preBreak(let kind, let remaining, _):
+        case .preBreak(let kind, let remaining, let currentPresentation):
             if idleSeconds >= effectiveLongIdleThresholdSeconds {
                 recordNaturalBreakAndWaitForActivity()
                 return
@@ -313,7 +321,7 @@ public final class FocusEngine {
                 typingGraceUsedSeconds += allowedDelta
                 totalDeferredSeconds += allowedDelta
                 let heldRemaining = max(remaining, min(preBreakDurationSeconds, arbiterConfig.typingGraceWindowSeconds))
-                phase = .preBreak(kind: kind, remainingSeconds: heldRemaining, presentation: .fullOverlay)
+                phase = .preBreak(kind: kind, remainingSeconds: heldRemaining, presentation: currentPresentation)
 
             case .allowBreak(let presentation, let controls):
                 let nextRemaining = remaining - dt
@@ -514,6 +522,13 @@ public final class FocusEngine {
             lastTickMonotonic = clock.monotonicSeconds
             phase = .focusing
         }
+    }
+
+    /// Clears the current round and any break UI while preserving daily statistics.
+    public func reset() {
+        resetCurrentRoundState()
+        lastTickMonotonic = clock.monotonicSeconds
+        phase = .idleWaitingFirstActivity
     }
 
     public func setPreset(_ newPreset: RhythmPreset) {
