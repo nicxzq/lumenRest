@@ -22,7 +22,51 @@ final class UISmoke {
         later(0.35) {
             self.expect(self.app.smokeStatus.popover, "Popover did not open")
             self.measure("popover")
-            self.app.smokePopover()
+            self.app.smokeOpenPreferences()
+            self.later(0.35) { self.checkPreferences() }
+        }
+    }
+
+    private func checkPreferences() {
+        expect(!app.smokeStatus.popover, "Popover remained open behind Preferences")
+        expect(app.preferencesCount == 1, "Preferences window count did not reach 1")
+        guard let preferences = app.smokePreferences else { finish(); return }
+        weak var releasedController = preferences
+        weak var releasedWindow = preferences.window
+        expect(preferences.window?.isKeyWindow == true, "Preferences did not acquire keyboard focus")
+        app.smokeAdvance(1)
+        let remaining = app.smokeFocusSeconds
+        let counts = app.sensorWhitelistCounts
+        for index in 0..<4 {
+            preferences.selectTab(at: index)
+            expect(preferences.selectedTabIndex == index, "Preferences tab \(index) did not select")
+            if index == 0 { preferences.submitIdleAndPreBreak(t1Minutes: 4, preBreakSeconds: 7) }
+            if index == 2 {
+                preferences.submitBundleID("com.lumenrest.ui-smoke.fullscreen")
+                preferences.submitBundleID("com.lumenrest.ui-smoke.color", color: true)
+            }
+        }
+        expect(app.sensorWhitelistCounts.fullscreen == counts.fullscreen + 1 &&
+               app.sensorWhitelistCounts.color == counts.color + 1, "Preferences did not hot-update sensor whitelists")
+        expect(app.engineSettings.idle.shortIdleThresholdSeconds == 240 &&
+               app.engineSettings.preBreak == 7, "Preferences did not hot-update engine timing")
+        expect(app.smokeFocusSeconds == remaining && remaining < 6, "Editing Preferences reset the focus timer")
+        preferences.submitLaunchAtLogin(true)
+        expect(preferences.launchAtLogin, "Dry-run login startup did not enable")
+        preferences.submitResetDefaults()
+        expect(preferences.launchAtLogin, "Resetting defaults cleared launchAtLogin")
+        expect(app.sensorWhitelistCounts == counts, "Resetting defaults did not clear custom whitelists")
+        expect(app.engineSettings.idle.shortIdleThresholdSeconds == 180 &&
+               app.engineSettings.preBreak == 10, "Resetting defaults did not restore engine timing")
+        preferences.submitLaunchAtLogin(false)
+        expect(!preferences.launchAtLogin, "Dry-run login startup did not disable")
+        app.smokeRestoreTiming()
+        measure("preferences")
+        preferences.close()
+        expect(app.preferencesCount == 0, "Preferences window count did not return to 0")
+        later(0.35) {
+            self.expect(releasedController == nil && releasedWindow == nil, "Preferences window or controller remained retained")
+            self.measure("preferences released")
             self.app.smokeAdvance(2)
             self.later(0.35) { self.checkBlink() }
         }

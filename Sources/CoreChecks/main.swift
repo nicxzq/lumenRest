@@ -591,6 +591,171 @@ func testSettingsAndDisplayMath() {
           "Extreme positive calibration clamps without overflow")
 }
 
+func testPhase3Settings() {
+    let anchor = WakeUpAnchorSchedule(
+        wakeUpMinute: 345, awakeHours: 15.5, transitionHours: 1.5,
+        dayKelvin: 6100, dayBrightness: 0.95, nightKelvin: 2450, nightBrightness: 0.65
+    )
+    let timed = TimedSchedule(
+        dayKelvin: 6000, dayBrightness: 0.92, nightKelvin: 2350, nightBrightness: 0.63,
+        nightStartMinute: 1260, nightEndMinute: 390, transitionMinutes: 75
+    )
+    let anchorMode = EyeShieldMode.wakeUpAnchor(
+        wakeUpMinute: 345, awakeHours: 15.5, transitionHours: 1.5,
+        dayKelvin: 6100, dayBrightness: 0.95, nightKelvin: 2450, nightBrightness: 0.65
+    )
+    let timedMode = EyeShieldMode.scheduled(
+        dayKelvin: 6000, dayBrightness: 0.92, nightKelvin: 2350, nightBrightness: 0.63,
+        nightStartMinute: 1260, nightEndMinute: 390, transitionMinutes: 75
+    )
+    let manual = (kelvin: 3100, brightness: 0.72)
+    let manualMode = EyeShieldMode.manual(kelvin: manual.kelvin, brightness: manual.brightness)
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+
+    do {
+        for (index, mode) in [anchorMode, timedMode].enumerated() {
+            let config = EyeShieldConfig(isEnabled: false, mode: mode)
+            // The Phase 2 eyeShieldConfig JSON shape is unchanged.
+            let oldConfig = String(decoding: try encoder.encode(config), as: UTF8.self)
+            let oldJSON = Data("{\"eyeShieldConfig\":\(oldConfig),\"yieldToNightShift\":true}".utf8)
+            var upgraded = try decoder.decode(LumenSettings.self, from: oldJSON)
+            check(upgraded.eyeShieldConfig == config && upgraded.yieldToNightShift, "Phase 2 settings keep their prior values")
+            check(upgraded.preBreakDurationSeconds == 10 && !upgraded.launchAtLogin, "Phase 2 settings get Phase 3 scalar defaults")
+            check(upgraded.wakeUpAnchorSchedule == (index == 0 ? anchor : WakeUpAnchorSchedule()), "Phase 2 wake-up template migration")
+            check(upgraded.timedSchedule == (index == 1 ? timed : TimedSchedule()), "Phase 2 timed template migration")
+            upgraded.applyEyeShieldScheduleKind(2, fallbackManual: manual)
+            check(upgraded.eyeShieldConfig.mode == manualMode, "Switching to manual uses the supplied values")
+            upgraded.applyEyeShieldScheduleKind(index, fallbackManual: manual)
+            check(upgraded.eyeShieldConfig == config, "Restoring schedule \(index) keeps every migrated parameter")
+        }
+
+        var settings = LumenSettings(
+            preBreakDurationSeconds: 17.5, launchAtLogin: true,
+            wakeUpAnchorSchedule: anchor, timedSchedule: timed
+        )
+        settings.applyEyeShieldScheduleKind(0, fallbackManual: manual)
+        settings.wakeUpAnchorSchedule.wakeUpMinute = 360
+        check(settings.eyeShieldConfig.mode == settings.wakeUpAnchorSchedule.mode, "Editing the active wake-up template updates the mode")
+        settings.applyEyeShieldScheduleKind(1, fallbackManual: manual)
+        settings.timedSchedule.transitionMinutes = 45
+        check(settings.eyeShieldConfig.mode == settings.timedSchedule.mode, "Editing the active timed template updates the mode")
+        settings.wakeUpAnchorSchedule.awakeHours = 14
+        check(settings.eyeShieldConfig.mode == settings.timedSchedule.mode, "Editing the inactive wake-up template keeps the timed mode")
+
+        settings.applyEyeShieldScheduleKind(-1, fallbackManual: manual)
+        settings.timedSchedule.nightStartMinute = 1200
+        check(settings.eyeShieldConfig.mode == manualMode, "Editing a template in manual mode keeps the manual values")
+        var restored = try decoder.decode(LumenSettings.self, from: encoder.encode(settings))
+        check(restored == settings, "Phase 3 scalar values and both custom templates persist in manual mode")
+        restored.applyEyeShieldScheduleKind(0, fallbackManual: manual)
+        check(restored.eyeShieldConfig.mode == settings.wakeUpAnchorSchedule.mode, "Wake-up template restores after reloading manual settings")
+        restored.applyEyeShieldScheduleKind(1, fallbackManual: manual)
+        check(restored.eyeShieldConfig.mode == settings.timedSchedule.mode, "Timed template restores after reloading manual settings")
+
+        // A persisted template takes precedence over migration from the active mode.
+        restored.eyeShieldConfig.mode = timedMode
+        let explicit = try decoder.decode(LumenSettings.self, from: encoder.encode(restored))
+        check(explicit == restored, "Phase 3 decoding keeps an explicitly stored template")
+    } catch {
+        check(false, "Phase 3 settings checks threw: \(error)")
+    }
+}
+
+func testLaunchAgentSpec() {
+    do {
+        let path = "/Applications/LumenRest & Friends.app/Contents/MacOS/LumenApp"
+        let data = try LaunchAgentSpec.renderPlistData(executablePath: path)
+        var format = PropertyListSerialization.PropertyListFormat.binary
+        let plist = try PropertyListSerialization.propertyList(from: data, format: &format) as? NSDictionary
+        check(format == .xml, "LaunchAgent plist uses XML format")
+        check(plist?.isEqual(to: [
+            "Label": "com.lumenrest.app",
+            "ProgramArguments": [path],
+            "RunAtLoad": true,
+            "KeepAlive": false,
+            "ProcessType": "Interactive",
+            "LimitLoadToSessionType": "Aqua"
+        ]) == true, "LaunchAgent plist round-trips every key and the executable path")
+    } catch {
+        check(false, "LaunchAgent plist checks threw: \(error)")
+    }
+
+    let fileManager = FileManager.default
+    let home = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let userApplications = home.appendingPathComponent("Applications", isDirectory: true)
+    let systemApplications = URL(fileURLWithPath: "/Applications", isDirectory: true)
+    let mounted = URL(fileURLWithPath: "/Volumes/LumenRest/LumenRest.app", isDirectory: true)
+    let build = home.appendingPathComponent(".build/release", isDirectory: true)
+    let dist = home.appendingPathComponent("dist/LumenRest.app", isDirectory: true)
+    let renamed = userApplications.appendingPathComponent("LumenRest Preview.app", isDirectory: true)
+    let standard = userApplications.appendingPathComponent("LumenRest.app", isDirectory: true)
+
+    func resolve(_ bundle: URL) -> LaunchAgentExecutableResolution {
+        LaunchAgentSpec.resolveInstalledExecutablePath(bundleURL: bundle, homeDirectory: home)
+    }
+
+    func makeExecutable(in bundle: URL, permissions: Int) throws -> URL {
+        let executable = bundle.appendingPathComponent("Contents/MacOS/LumenApp")
+        try fileManager.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+        try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: executable.path)
+        return executable
+    }
+
+    defer {
+        if fileManager.fileExists(atPath: home.path) {
+            do {
+                try fileManager.removeItem(at: home)
+            } catch {
+                check(false, "Could not clean up temporary LaunchAgent fixtures: \(error)")
+            }
+        }
+    }
+    do {
+        let buildExecutable = try makeExecutable(in: build, permissions: 0o700)
+        _ = try makeExecutable(in: dist, permissions: 0o700)
+        let renamedExecutable = try makeExecutable(in: renamed, permissions: 0o700)
+        let standardExecutable = try makeExecutable(in: standard, permissions: 0o600)
+
+        let systemExecutable = systemApplications.appendingPathComponent("LumenRest.app/Contents/MacOS/LumenApp")
+        // A real system installation takes precedence on a developer's machine.
+        let systemInstall: LaunchAgentExecutableResolution? =
+            fileManager.isExecutableFile(atPath: systemExecutable.path)
+            && systemExecutable.resolvingSymlinksInPath().path.hasPrefix("/Applications/")
+            ? .ready(executableURL: systemExecutable) : nil
+        for bundle in [mounted, build, dist, standard] {
+            let expected = LaunchAgentExecutableResolution.notInstalled(
+                expectedApplicationsURL: systemApplications, currentBundleURL: bundle
+            )
+            check(resolve(bundle) == (systemInstall ?? expected), "LaunchAgent skips uninstalled or non-executable bundle at \(bundle.path)")
+        }
+        check(resolve(renamed) == (systemInstall ?? .ready(executableURL: renamedExecutable)), "LaunchAgent accepts a renamed app directly in Applications")
+
+        let nested = userApplications.appendingPathComponent("Subfolder/Nested.app", isDirectory: true)
+        _ = try makeExecutable(in: nested, permissions: 0o700)
+        check(resolve(nested) == (systemInstall ?? .notInstalled(expectedApplicationsURL: systemApplications, currentBundleURL: nested)),
+              "LaunchAgent rejects a nested Applications bundle")
+
+        try fileManager.removeItem(at: standardExecutable)
+        try fileManager.createSymbolicLink(at: standardExecutable, withDestinationURL: buildExecutable)
+        check(resolve(standard) == (systemInstall ?? .notInstalled(expectedApplicationsURL: systemApplications, currentBundleURL: standard)),
+              "LaunchAgent rejects an executable symlink into the build directory")
+
+        try fileManager.removeItem(at: standardExecutable)
+        _ = try makeExecutable(in: standard, permissions: 0o700)
+        check(resolve(renamed) == (systemInstall ?? .ready(executableURL: standardExecutable)), "LaunchAgent prioritizes the standard install over the current renamed app")
+        check(resolve(mounted) == (systemInstall ?? .ready(executableURL: standardExecutable)), "LaunchAgent resolves an existing install when opened from a mounted image")
+
+        try fileManager.removeItem(at: standardExecutable)
+        try fileManager.createSymbolicLink(at: standardExecutable, withDestinationURL: renamedExecutable)
+        check(resolve(mounted) == (systemInstall ?? .ready(executableURL: standardExecutable)),
+              "LaunchAgent accepts an executable symlink whose target stays in Applications")
+    } catch {
+        check(false, "LaunchAgent executable resolution checks threw: \(error)")
+    }
+}
+
 // MARK: - Run All Checks
 
 testEyeShieldModel()
@@ -600,6 +765,8 @@ testBreakArbiter()
 testCrossDayStatsAndJSON()
 testPreBreakPresentationAndEnd()
 testSettingsAndDisplayMath()
+testPhase3Settings()
+testLaunchAgentSpec()
 
 if failedChecks == 0 {
     print("CoreChecks PASSED: \(totalChecks)/\(totalChecks) assertions passed.")

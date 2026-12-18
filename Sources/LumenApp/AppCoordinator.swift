@@ -3,7 +3,8 @@ import LumenCore
 import LumenDisplay
 import LumenSensors
 
-final class AppCoordinator: NSObject, NSApplicationDelegate {
+final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private let launchAgent: LaunchAgentManager
     private let smoke: Bool
     private let dryDisplay: Bool
     private let smokeClock: ManualClock?
@@ -14,8 +15,8 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     private let sensors: SensorHub
     private let display: DisplayController?
     private let status = StatusBarController()
-    private let console = PopoverViewController()
-    private let popover = NSPopover()
+    private var popover: NSPopover?
+    private var console: PopoverViewController? { popover?.contentViewController as? PopoverViewController }
     private let capsule = PreBreakCapsuleController()
     private let blink = BlinkPromptController()
     private let overlay = BreakOverlayController()
@@ -30,11 +31,15 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     private var lastDay: String?
     private var lastSave = 0.0
     private var lastPhase: StatusReading.Kind?
-    private var lastSize = NSSize.zero
+    private var presentingBreak = false
     private var settingsSave: DispatchWorkItem?
+    private var calibrationSave: DispatchWorkItem?
+    private var preferencesWindowController: PreferencesWindowController?
     private var smokeRunner: UISmoke?
 
     init(smoke: Bool, dryDisplay: Bool) {
+        let launchAgent = LaunchAgentManager(dryRun: smoke)
+        self.launchAgent = launchAgent
         self.smoke = smoke
         self.dryDisplay = smoke || dryDisplay
         let testClock = smoke ? ManualClock(currentDate: Date(), calendar: .current) : nil
@@ -50,23 +55,18 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
                                     roundsBeforeLongBreak: 2)
             config.blinkConfig = BlinkConfig(intervalSeconds: 2)
         }
+        config.launchAtLogin = launchAgent.isEnabled
         settings = config
         engine = FocusEngine(clock: clock, preset: config.preset, blinkConfig: config.blinkConfig,
-                             idleConfig: config.idleConfig, arbiterConfig: config.arbiterConfig)
+                             idleConfig: config.idleConfig, arbiterConfig: config.arbiterConfig,
+                             preBreakDurationSeconds: config.preBreakDurationSeconds)
         sensors = SensorHub(settings: config)
         display = self.dryDisplay ? nil : DisplayController()
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        popover.behavior = .transient
-        popover.contentViewController = console
-        console.onSizeChange = { [weak self] size in
-            guard let self = self, self.lastSize != size else { return }
-            self.lastSize = size
-            self.popover.contentSize = size
-        }
-        console.onCommand = { [weak self] in self?.command($0) }
+        installMainMenu()
         status.onClick = { [weak self] in self?.togglePopover() }
         capsule.onAction = { [weak self] in self?.breakAction($0) }
         overlay.onAction = { [weak self] in self?.breakAction($0) }
@@ -83,10 +83,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
                     NSLog("LumenRest: cannot read calibrations: %@", error.localizedDescription)
                 }
             }
-            let result = display.configureEmergencyReset(enabled: settings.globalResetHotkeyEnabled) { [weak self] in
-                self?.emergencyReset()
-            }
-            if result != 0 { NSLog("LumenRest: cannot register emergency hotkey (%d)", result) }
+            configureEmergencyReset()
         }
 
         if !smoke {
@@ -99,7 +96,10 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.render() }
+        ) { [weak self] _ in
+            self?.refreshPreferences()
+            self?.render()
+        }
         tick()
         if smoke {
             let runner = UISmoke(app: self)
@@ -115,9 +115,9 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         persistence?.saveSettings(settings)
         saveStats()
         persistence?.flush()
-        if let display = display, let url = persistence?.calibrationsURL {
-            do { try display.saveCalibrations(to: url) }
-            catch { NSLog("LumenRest: cannot save calibrations: %@", error.localizedDescription) }
+        if calibrationSave != nil {
+            calibrationSave?.cancel()
+            saveCalibrations()
         }
         sensors.stopMonitoring()
         display?.shutdown()
@@ -171,7 +171,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     private func closePresentation() {
-        popover.close()
+        popover?.close()
         capsule.close()
         blink.close(animated: false)
         overlay.close(animated: false)
@@ -186,6 +186,14 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     private func render() {
+        if case .onBreak = engine.phase, !sleeping && !locked {
+            if !presentingBreak {
+                presentingBreak = true
+                preferencesWindowController?.window?.endEditing(for: nil)
+            }
+        } else {
+            presentingBreak = false
+        }
         let reading = StatusReading(engine: engine)
         let model = EyeShieldModel(config: settings.eyeShieldConfig)
         let nightShift = display?.nightShiftMonitor.isNightShiftActive ?? false
@@ -199,7 +207,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             output = nil
         }
         status.update(reading, mode: settings.statusBarMode)
-        if popover.isShown || openingPopover {
+        if let console = console {
             let suppression: String?
             switch output?.suppressedReason {
             case "Night Shift": suppression = "已暂避 Night Shift"
@@ -224,9 +232,9 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             } else {
                 capsule.close()
             }
-            if engine.isBlinkPromptActive { blink.show() } else { blink.close() }
+            if settings.blinkConfig.enabled && engine.isBlinkPromptActive { blink.show() } else { blink.close() }
             if case .onBreak(let kind, let remaining, let total, let presentation, let controls) = engine.phase {
-                popover.close()
+                popover?.close()
                 overlay.update(kind: kind, remaining: remaining, total: total, presentation: presentation,
                                controls: controls, date: clock.currentDate, calendar: clock.calendar)
             } else {
@@ -241,19 +249,32 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         }
     }
 
-    private var openingPopover = false
-
     private func togglePopover() {
-        if popover.isShown {
+        if let popover = popover {
             popover.close()
-        } else if let button = status.button {
-            if case .onBreak = engine.phase { return }
-            openingPopover = true
-            render()
-            openingPopover = false
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            console.view.window?.makeKey()
+            return
         }
+        guard let button = status.button else { return }
+        if case .onBreak = engine.phase { return }
+
+        let popover = NSPopover()
+        let console = PopoverViewController()
+        popover.behavior = .transient
+        popover.delegate = self
+        popover.contentViewController = console
+        console.onSizeChange = { [weak popover] size in
+            guard let popover = popover, popover.contentSize != size else { return }
+            popover.contentSize = size
+        }
+        console.onCommand = { [weak self] in self?.command($0) }
+        self.popover = popover
+        render()
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        console.view.window?.makeKey()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if notification.object as? NSPopover === popover { popover = nil }
     }
 
     private var combinedStats: StatsStore {
@@ -326,47 +347,40 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     private func command(_ command: PopoverViewController.Command) {
-        console.report(nil)
-        let previous = settings
+        console?.report(nil)
+        var next = settings
         switch command {
         case .preset(let preset):
-            settings.preset = preset
-            engine.setPreset(preset)
+            next.preset = preset
         case .eyeShield(let enabled):
-            settings.eyeShieldConfig.isEnabled = enabled
+            next.eyeShieldConfig.isEnabled = enabled
         case .kelvin(let kelvin):
-            settings.eyeShieldConfig.mode = .manual(kelvin: kelvin, brightness: desiredColor.brightness)
+            next.eyeShieldConfig.mode = .manual(kelvin: kelvin, brightness: desiredColor.brightness)
         case .brightness(let brightness):
-            settings.eyeShieldConfig.mode = .manual(kelvin: desiredColor.kelvin, brightness: brightness)
+            next.eyeShieldConfig.mode = .manual(kelvin: desiredColor.kelvin, brightness: brightness)
         case .scene(let kelvin, let brightness):
-            settings.eyeShieldConfig.mode = .manual(kelvin: kelvin, brightness: brightness)
+            next.eyeShieldConfig.mode = .manual(kelvin: kelvin, brightness: brightness)
         case .schedule(let index):
-            switch index {
-            case 0: settings.eyeShieldConfig.mode = EyeShieldConfig().mode
-            case 1:
-                settings.eyeShieldConfig.mode = .scheduled(
-                    dayKelvin: 6500, dayBrightness: 1, nightKelvin: 2700, nightBrightness: 0.8,
-                    nightStartMinute: 22 * 60, nightEndMinute: 7 * 60, transitionMinutes: 120)
-            default:
-                let value = desiredColor
-                settings.eyeShieldConfig.mode = .manual(kelvin: value.kelvin, brightness: value.brightness)
-            }
+            next.applyEyeShieldScheduleKind(index, fallbackManual: (desiredColor.kelvin, desiredColor.brightness))
         case .enforcement(let mode):
-            settings.arbiterConfig.enforcementMode = mode
-            engine.arbiterConfig = settings.arbiterConfig
+            next.arbiterConfig.enforcementMode = mode
         case .fullscreen(let policy):
-            settings.arbiterConfig.fullscreenPolicy = policy
-            engine.arbiterConfig = settings.arbiterConfig
+            next.arbiterConfig.fullscreenPolicy = policy
         case .statusBar(let mode):
-            settings.statusBarMode = mode
+            next.statusBarMode = mode
+        case .openPreferences:
+            popover?.animates = false
+            popover?.close()
+            openPreferences()
+            return
         case .takeOver:
             if display?.nightShiftMonitor.setNightShiftEnabled(false) == true {
-                settings.yieldToNightShift = false
+                next.yieldToNightShift = false
             } else {
-                console.report("无法关闭 Night Shift，可选择暂避")
+                console?.report("无法关闭 Night Shift，可选择暂避")
             }
         case .yield:
-            settings.yieldToNightShift = true
+            next.yieldToNightShift = true
         case .resumeColor:
             emergency = false
             display?.resumeAfterEmergencyReset()
@@ -380,6 +394,39 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        applySettings(next)
+    }
+
+    func applySettings(_ next: LumenSettings, calibrations: [UUID: DisplayCalibrationOffset]? = nil) {
+        let previous = settings
+        var updated = next
+        if next.launchAtLogin != previous.launchAtLogin {
+            do {
+                try launchAgent.setEnabled(next.launchAtLogin)
+                preferencesWindowController?.reportStartup(nil)
+            } catch {
+                preferencesWindowController?.reportStartup(error.localizedDescription)
+            }
+            updated.launchAtLogin = launchAgent.isEnabled
+        }
+        settings = updated
+        if updated.preset != previous.preset { engine.setPreset(updated.preset) }
+        engine.blinkConfig = updated.blinkConfig
+        if !updated.blinkConfig.enabled { blink.close(animated: false) }
+        engine.idleConfig = updated.idleConfig
+        engine.arbiterConfig = updated.arbiterConfig
+        engine.preBreakDurationSeconds = max(1, updated.preBreakDurationSeconds)
+        sensors.updateSettings(updated)
+        if updated.globalResetHotkeyEnabled != previous.globalResetHotkeyEnabled {
+            configureEmergencyReset()
+        }
+        if let display = display, let calibrations = calibrations, display.calibrations != calibrations {
+            display.calibrations = calibrations
+            calibrationSave?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.saveCalibrations() }
+            calibrationSave = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300), execute: work)
+        }
         if settings != previous {
             settingsSave?.cancel()
             let work = DispatchWorkItem { [weak self] in
@@ -389,7 +436,80 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             settingsSave = work
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300), execute: work)
         }
+        refreshPreferences()
         render()
+    }
+
+    private func installMainMenu() {
+        guard NSApp.mainMenu == nil else { return }
+        let menu = NSMenu()
+        func add(_ title: String, _ items: [(String, Selector, String)]) -> NSMenu {
+            let root = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: title)
+            for (name, action, key) in items {
+                submenu.addItem(withTitle: name, action: action, keyEquivalent: key)
+            }
+            root.submenu = submenu
+            menu.addItem(root)
+            return submenu
+        }
+        _ = add("LumenRest", [("退出 LumenRest", #selector(NSApplication.terminate(_:)), "q")])
+        _ = add("编辑", [
+            ("撤销", Selector(("undo:")), "z"), ("重做", Selector(("redo:")), "Z"),
+            ("剪切", #selector(NSText.cut(_:)), "x"), ("复制", #selector(NSText.copy(_:)), "c"),
+            ("粘贴", #selector(NSText.paste(_:)), "v"), ("全选", #selector(NSText.selectAll(_:)), "a")
+        ])
+        NSApp.windowsMenu = add("窗口", [("关闭", #selector(NSWindow.performClose(_:)), "w")])
+        NSApp.mainMenu = menu
+    }
+
+    private func configureEmergencyReset() {
+        guard let display = display else { return }
+        let result = display.configureEmergencyReset(enabled: settings.globalResetHotkeyEnabled) { [weak self] in
+            self?.emergencyReset()
+        }
+        if result != 0 { NSLog("LumenRest: cannot register emergency hotkey (%d)", result) }
+    }
+
+    private func saveCalibrations() {
+        calibrationSave = nil
+        guard let display = display, let url = persistence?.calibrationsURL else { return }
+        do { try display.saveCalibrations(to: url) }
+        catch { NSLog("LumenRest: cannot save calibrations: %@", error.localizedDescription) }
+    }
+
+    private func openPreferences() {
+        if preferencesWindowController == nil {
+            let controller = PreferencesWindowController(dryDisplay: dryDisplay, configDirectory: persistence?.calibrationsURL.deletingLastPathComponent())
+            controller.onChange = { [weak self] in self?.applySettings($0, calibrations: $1) }
+            controller.onClose = { [weak self] in self?.preferencesWindowController = nil }
+            preferencesWindowController = controller
+        }
+        settings.launchAtLogin = launchAgent.isEnabled
+        refreshPreferences()
+        preferencesWindowController?.open()
+    }
+
+    private func refreshPreferences() {
+        preferencesWindowController?.update(settings, calibrations: display?.calibrations ?? [:],
+                                            manualColor: desiredColor)
+    }
+
+    var preferencesCount: Int { preferencesWindowController == nil ? 0 : 1 }
+    var sensorWhitelistCounts: (fullscreen: Int, color: Int) {
+        (sensors.appContext.excludedFullscreenBundleIDs.count, sensors.appContext.excludedColorBundleIDs.count)
+    }
+    var engineSettings: (idle: IdleConfig, preBreak: Double, blink: BlinkConfig, arbiter: ArbiterConfig) {
+        (engine.idleConfig, engine.preBreakDurationSeconds, engine.blinkConfig, engine.arbiterConfig)
+    }
+    var smokeFocusSeconds: Double { engine.focusRemainingSeconds }
+    var smokePreferences: PreferencesWindowController? { preferencesWindowController }
+    func smokeOpenPreferences() { command(.openPreferences) }
+    func smokeRestoreTiming() {
+        var next = settings
+        next.preset = .custom(focusSeconds: 6, shortBreakSeconds: 20, longBreakSeconds: 300, roundsBeforeLongBreak: 2)
+        next.blinkConfig = BlinkConfig(intervalSeconds: 2)
+        applySettings(next)
     }
 
     // Smoke drives the same tick, action, and rendering paths with a deterministic clock.
@@ -407,7 +527,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     func smokeReset() { emergencyReset() }
     var smokeStatus: (popover: Bool, capsule: Bool, blink: Bool, blinkWindows: Int, overlays: Int,
                       visibleOverlays: Int, key: Bool, completed: Int) {
-        (popover.isShown, capsule.isShowing, blink.isShowing, blink.windowCount, overlay.windowCount,
+        (popover?.isShown == true, capsule.isShowing, blink.isShowing, blink.windowCount, overlay.windowCount,
          overlay.visibleCount, overlay.canReceiveEscape, engine.stats.currentDay.completedBreaks)
     }
 }

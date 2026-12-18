@@ -10,7 +10,7 @@ final class PopoverViewController: NSViewController {
         case preset(RhythmPreset), eyeShield(Bool), kelvin(Int), brightness(Double)
         case scene(Int, Double), schedule(Int), enforcement(EnforcementMode)
         case fullscreen(FullscreenPolicy), statusBar(StatusBarDisplayMode)
-        case takeOver, yield, resumeColor, breakNow, pause, quit
+        case takeOver, yield, resumeColor, breakNow, pause, openPreferences, quit
     }
 
     var onCommand: (Command) -> Void = { _ in }
@@ -41,6 +41,7 @@ final class PopoverViewController: NSViewController {
     private let kelvinValue = label(size: 12, weight: .medium, digits: true)
     private let brightnessValue = label(size: 12, weight: .medium, digits: true)
     private var selectedPreset: RhythmPreset?
+    private var selectedEnforcement: EnforcementMode = .skippable
     private var noticeOverride: String?
     var onSizeChange: (NSSize) -> Void = { _ in }
 
@@ -114,7 +115,7 @@ final class PopoverViewController: NSViewController {
         ], spacing: 6)
         add(card(colors))
 
-        connect(enforcement, items: ["可跳过", "强制（长按 5 秒）"], action: #selector(changeEnforcement))
+        connect(enforcement, items: ["可跳过", "强制"], action: #selector(changeEnforcement))
         connect(fullscreen, items: ["全屏穿透", "白名单角落 HUD", "白名单延后"], action: #selector(changeFullscreen))
         connect(statusBar, items: ["环 + 倒计时", "仅环", "纯图标"], action: #selector(changeStatusBar))
         let policies = stack([row("休息模式", enforcement), row("全屏策略", fullscreen),
@@ -126,8 +127,10 @@ final class PopoverViewController: NSViewController {
         breakButton.actionHandler = { [weak self] in self?.onCommand(.breakNow) }
         pauseButton.actionHandler = { [weak self] in self?.onCommand(.pause) }
         let quit = ActionButton("退出 LumenRest") { [weak self] in self?.onCommand(.quit) }
-        for button in [breakButton, pauseButton, quit] { button.controlSize = .small }
-        add(stack([breakButton, pauseButton, quit], axis: .horizontal, spacing: 3))
+        let preferences = ActionButton("偏好设置…") { [weak self] in self?.onCommand(.openPreferences) }
+        for button in [breakButton, pauseButton, preferences, quit] { button.controlSize = .small }
+        add(stack([breakButton, pauseButton], axis: .horizontal, spacing: 6))
+        add(stack([preferences, quit], axis: .horizontal, spacing: 6))
     }
 
     func update(reading: StatusReading, settings: LumenSettings, values: EyeShieldOutput,
@@ -166,7 +169,8 @@ final class PopoverViewController: NSViewController {
         let note = noticeOverride ?? suppression
         notice.isHidden = note == nil
         notice.stringValue = note ?? ""
-        enforcement.selectItem(at: settings.arbiterConfig.enforcementMode == .skippable ? 0 : 1)
+        selectedEnforcement = settings.arbiterConfig.enforcementMode
+        enforcement.selectItem(at: selectedEnforcement == .skippable ? 0 : 1)
         fullscreen.selectItem(at: Self.fullscreenModes.firstIndex(of: settings.arbiterConfig.fullscreenPolicy) ?? 0)
         statusBar.selectItem(at: StatusBarDisplayMode.allCases.firstIndex(of: settings.statusBarMode) ?? 0)
         let minutes = Int(min(max(0, record.totalFocusSeconds / 60), Double(Int32.max)))
@@ -281,7 +285,9 @@ final class PopoverViewController: NSViewController {
     @objc private func changeBrightness() { onCommand(.brightness(brightness.doubleValue)) }
     @objc private func changeSchedule() { onCommand(.schedule(schedule.indexOfSelectedItem)) }
     @objc private func changeEnforcement() {
-        onCommand(.enforcement(enforcement.indexOfSelectedItem == 0 ? .skippable : .defaultEnforced))
+        let skippable = enforcement.indexOfSelectedItem == 0
+        guard skippable != (selectedEnforcement == .skippable) else { return }
+        onCommand(.enforcement(skippable ? .skippable : .defaultEnforced))
     }
     @objc private func changeFullscreen() { onCommand(.fullscreen(Self.fullscreenModes[fullscreen.indexOfSelectedItem])) }
     @objc private func changeStatusBar() { onCommand(.statusBar(StatusBarDisplayMode.allCases[statusBar.indexOfSelectedItem])) }

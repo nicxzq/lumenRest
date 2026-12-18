@@ -14,6 +14,11 @@ public final class SensorHub {
         )
     }
 
+    public func updateSettings(_ settings: LumenSettings) {
+        appContext.excludedFullscreenBundleIDs = settings.excludedFullscreenBundleIDs
+        appContext.excludedColorBundleIDs = settings.excludedColorBundleIDs
+    }
+
     public func startMonitoring() {
         lifecycle.startMonitoring()
         meeting.startMonitoring()
