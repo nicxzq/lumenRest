@@ -34,21 +34,72 @@ final class UISmoke {
 
     private func openConsole() {
         measure("resident")
+        let originalLanguage = app.smokeLanguage
+        app.smokeSelectLanguage(.en)
         app.smokeSetOnboarding(completed: false)
         app.smokePopover()
+        checkOnboarding(language: .en) {
+            self.app.smokeSelectLanguage(.zhHans)
+            self.app.smokeSetOnboarding(completed: false)
+            self.app.smokeConsole?.smokeLimitHeight(420)
+            self.checkOnboarding(language: .zhHans) {
+                self.app.smokeSelectLanguage(originalLanguage)
+                self.app.smokeRestoreTiming()
+                weak var releasedConsole = self.app.smokeConsole
+                self.app.smokePopover()
+                self.later(0.35) {
+                    self.expect(releasedConsole == nil, "Popover controller remained after close")
+                    self.measure("popover released")
+                    self.expect((self.samples.last ?? .infinity) < 30, "Released popover exceeded 30 MB")
+                    self.app.smokeOpenPreferences()
+                    self.later(0.35) { self.checkPreferences() }
+                }
+            }
+        }
+    }
+
+    private func checkOnboarding(language: AppLanguage, then completion: @escaping () -> Void) {
         later(0.35) {
             self.expect(self.app.smokeStatus.popover, "Popover did not open")
-            self.expect(self.app.smokeOnboarding.visible && self.app.smokeOnboarding.step == 0,
-                        "Onboarding did not appear on its first step")
-            self.app.smokeAdvanceOnboarding()
-            self.expect(self.app.smokeOnboarding.step == 1, "Onboarding did not advance")
-            self.app.smokeSkipOnboarding()
-            self.expect(self.app.smokeOnboarding.completed && !self.app.smokeOnboarding.visible,
-                        "Skipping onboarding did not persist completion and hide the banner")
-            print("[ui-smoke] onboarding checked")
-            self.measure("popover")
-            self.app.smokeOpenPreferences()
-            self.later(0.35) { self.checkPreferences() }
+            guard let console = self.app.smokeConsole else { self.finish(); return }
+            self.checkGuideLayout(step: 0, language: language)
+            console.smokeSelectPreset(at: 3)
+            self.expect(console.smokeCustomExpanded, "Custom duration form did not expand")
+            self.checkGuideLayout(step: 0, language: language)
+
+            if language == .en { console.smokeSelectPreset(at: 0) }
+            else { console.smokeApplyCustomPreset() }
+            self.later(0.35) {
+                self.checkGuideLayout(step: 1, language: language)
+                if language == .zhHans {
+                    self.expect(console.smokeScrollOffset > 8, "Eye Shield did not scroll into the short viewport")
+                }
+                console.smokeSelectScene()
+                self.later(0.35) {
+                    self.checkGuideLayout(step: 2, language: language)
+                    self.measure("onboarding \(language.rawValue)")
+                    self.expect((self.samples.last ?? .infinity) < 30, "Active onboarding exceeded 30 MB")
+                    self.app.smokeSkipOnboarding()
+                    self.later(0.25) {
+                        self.checkGuideLayout(step: nil, language: language)
+                        self.expect(self.app.smokeOnboarding.completed,
+                                    "Skipping onboarding did not persist completion")
+                        print("[ui-smoke] onboarding \(language.rawValue) checked")
+                        completion()
+                    }
+                }
+            }
+        }
+    }
+
+    private func checkGuideLayout(step: Int?, language: AppLanguage) {
+        let state = app.smokeOnboarding
+        let stage = "\(language.rawValue) onboarding \(step.map(String.init) ?? "hidden")"
+        expect(state.visible == (step != nil) && (step == nil || state.step == step),
+               "Unexpected state for \(stage)")
+        expect(app.smokeLanguage == language, "Wrong language for \(stage)")
+        for issue in app.smokeConsole?.smokeLayoutIssues() ?? ["missing console"] {
+            fail("\(stage): \(issue)")
         }
     }
 
@@ -73,6 +124,7 @@ final class UISmoke {
                 preferences.submitBundleID("com.lumenrest.ui-smoke.fullscreen")
                 preferences.submitBundleID("com.lumenrest.ui-smoke.color", color: true)
             }
+            for issue in preferences.smokeLayoutIssues() { fail("Preferences tab \(index): \(issue)") }
         }
         expect(app.sensorWhitelistCounts.fullscreen == counts.fullscreen + 1 &&
                app.sensorWhitelistCounts.color == counts.color + 1, "Preferences did not hot-update sensor whitelists")
@@ -82,6 +134,7 @@ final class UISmoke {
         let originalLanguage = app.smokeLanguage
         preferences.smokeSelectLanguage(.en)
         expect(preferences.window?.title == "LumenRest Settings", "Preferences title did not switch to English")
+        for issue in preferences.smokeLayoutIssues() { fail("English General preferences: \(issue)") }
         let tooltip = app.smokeStatusToolTip
         expect(tooltip == app.smokeExpectedStatusToolTip && tooltip?.contains("Focusing") == true,
                "Status bar tooltip did not switch to English")
@@ -92,6 +145,7 @@ final class UISmoke {
                "Language change rebuilt Preferences or changed the selected page")
         preferences.smokeSelectLanguage(.zhHans)
         expect(preferences.window?.title == "LumenRest 偏好设置", "Preferences title did not switch to Chinese")
+        for issue in preferences.smokeLayoutIssues() { fail("Chinese General preferences: \(issue)") }
         print("[ui-smoke] live English/Chinese checked")
         preferences.submitLaunchAtLogin(true)
         expect(preferences.launchAtLogin, "Dry-run login startup did not enable")
@@ -112,6 +166,7 @@ final class UISmoke {
         later(0.35) {
             self.expect(releasedController == nil && releasedWindow == nil, "Preferences window or controller remained retained")
             self.measure("preferences released")
+            self.expect((self.samples.last ?? .infinity) < 30, "Released Preferences exceeded 30 MB")
             self.app.smokeAdvance(2)
             self.later(0.35) { self.checkBlink() }
         }

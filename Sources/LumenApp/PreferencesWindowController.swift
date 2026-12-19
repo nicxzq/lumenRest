@@ -28,11 +28,11 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     private var calibrations: [UUID: DisplayCalibrationOffset] = [:]
     private var actions: [ObjectIdentifier: (PreferencesWindowController, NSControl) -> Void] = [:]
     private var refreshers: [(PreferencesWindowController) -> Void] = []
-    private let startupNotice = label(size: 12, color: .systemOrange)
+    private let startupNotice = NSTextField(wrappingLabelWithString: "")
     private var displays: [OnlineDisplay] = []
     private let displayMenu = NSPopUpButton()
     private let displayUUID = label(size: 11, color: .secondaryLabelColor, digits: true)
-    private let calibrationFields = NSStackView()
+    private let calibrationFields = fullWidthStack([], spacing: 9)
     private var fullscreenList: BundleWhitelist?
     private var colorList: BundleWhitelist?
     private var idleShortField: NSTextField?
@@ -69,7 +69,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
             let button = CapsuleActionButton { [weak self] in self?.selectTab(at: index) }
             button.alignment = .left
             sidebarLabels.append(button)
-            navigation.addArrangedSubview(stack([IconBadgeView(icons[index], color: colors[index]), button],
+            navigation.addFullWidthSubview(stack([IconBadgeView(icons[index], color: colors[index]), button],
                                                 axis: .horizontal, spacing: 6))
         }
         navigation.translatesAutoresizingMaskIntoConstraints = false
@@ -198,9 +198,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     private func column(_ views: [NSView]) -> NSStackView {
-        let column = stack(views, spacing: 9)
-        column.alignment = .width
-        return column
+        fullWidthStack(views, spacing: 9)
     }
 
     private final class GroupHeading: NSTextField {}
@@ -215,13 +213,13 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
                 index == 0 ? [row] : [DividerView(), row]
             }
             pin(column(dividerRows), inside: card, horizontal: 11, vertical: 9)
-            form.addArrangedSubview(card)
+            form.addFullWidthSubview(card)
             rows.removeAll()
         }
         for view in views {
             if view is GroupHeading {
                 flush()
-                form.addArrangedSubview(view)
+                form.addFullWidthSubview(view)
             } else {
                 rows.append(view)
             }
@@ -239,10 +237,9 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
             control.setAccessibilityLabel(title())
         }
         control.setAccessibilityLabel(title())
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        caption.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         control.setContentHuggingPriority(.required, for: .horizontal)
-        return stack([caption, spacer, control], axis: .horizontal)
+        return stack([caption, flexibleSpacer(), control], axis: .horizontal)
     }
 
     private func heading(_ title: @autoclosure @escaping () -> String) -> NSTextField {
@@ -536,11 +533,8 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         }, set: { owner, value in owner.editCalibration { $0.kelvinDelta = Int(value) } })
         let brightness = numberField(L10n.displayBrightnessScale, 0.5...1.5, get: { $0.calibration.brightnessScale },
                                      set: { owner, value in owner.editCalibration { $0.brightnessScale = value } })
-        calibrationFields.orientation = .vertical
-        calibrationFields.alignment = .width
-        calibrationFields.spacing = 9
-        calibrationFields.addArrangedSubview(row(L10n.displayKelvinOffset, kelvin))
-        calibrationFields.addArrangedSubview(row(L10n.displayBrightnessScale, brightness))
+        calibrationFields.addFullWidthSubview(row(L10n.displayKelvinOffset, kelvin))
+        calibrationFields.addFullWidthSubview(row(L10n.displayBrightnessScale, brightness))
         let reset = localizedButton({ L10n.resetCalibration }) { [weak self] in
             guard let self = self else { return }
             self.onChange(self.settings, [:])
@@ -591,7 +585,8 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         finder.isEnabled = configDirectory != nil
         let reset = localizedButton({ L10n.resetSettingsButton }) { [weak self] in self?.confirmReset() }
         let guidance = localizedButton({ L10n.revisitOnboarding }) { [weak self] in self?.onRevisitOnboarding() }
-        startupNotice.maximumNumberOfLines = 0
+        startupNotice.font = .systemFont(ofSize: 12)
+        startupNotice.textColor = .systemOrange
         wallpaperNotice.font = .systemFont(ofSize: 11)
         wallpaperNotice.textColor = .systemOrange
         updateNotices()
@@ -634,7 +629,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         let remove = localizedButton({ L10n.wallpaperRemove }) { [weak self] in self?.onRemoveWallpaper() }
         let buttons = stack([choose, remove], spacing: 5)
         buttons.alignment = .leading
-        let body = stack([preview, buttons, NSView()], axis: .horizontal)
+        let body = stack([preview, buttons, flexibleSpacer()], axis: .horizontal)
         let hint = detail(L10n.wallpaperHint)
         let unset = detail(L10n.wallpaperUnset)
         let controls = column([body, hint, unset])
@@ -655,6 +650,28 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     private func setLanguage(_ language: AppLanguage) { edit { $0.language = language } }
+
+    func smokeLayoutIssues() -> [String] {
+        window?.contentView?.layoutSubtreeIfNeeded()
+        guard let scroll = tabs.selectedTabViewItem?.view as? NSScrollView,
+              let document = scroll.documentView else { return ["missing selected preference form"] }
+        var issues: [String] = []
+
+        func check(_ parent: NSView) {
+            for child in parent.subviews where !child.isHidden {
+                let rect = child.alignmentRect(forFrame: child.frame)
+                if rect.minX < parent.bounds.minX - 0.5 || rect.maxX > parent.bounds.maxX + 0.5 {
+                    issues.append("\(type(of: child)) at \(rect) exceeds \(type(of: parent)) \(parent.bounds)")
+                }
+                if child is NSStackView || child is HIGCardView || child is BundleWhitelist {
+                    check(child)
+                }
+            }
+        }
+
+        check(document)
+        return issues
+    }
 
     func smokeSelectLanguage(_ language: AppLanguage) { setLanguage(language) }
 
@@ -762,8 +779,8 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
         }
         remove.isEnabled = false
         for button in [browse, running, remove, add] { button.controlSize = .small }
-        let controls = stack([browse, running, NSView()], axis: .horizontal, spacing: 4)
-        let column = stack([scroller, stack([remove, NSView()], axis: .horizontal), controls,
+        let controls = stack([browse, running, flexibleSpacer()], axis: .horizontal, spacing: 4)
+        let column = fullWidthStack([scroller, stack([remove, flexibleSpacer()], axis: .horizontal), controls,
                             stack([input, add], axis: .horizontal), notice], spacing: 6)
         localizers.append { [table, input, remove] in
             idColumn.title = L10n.allowlistBundleID
@@ -775,7 +792,6 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
             remove.title = L10n.removeSelected
         }
         relocalize()
-        column.alignment = .width
         report(nil)
         pin(column, inside: self, horizontal: 0, vertical: 0)
     }

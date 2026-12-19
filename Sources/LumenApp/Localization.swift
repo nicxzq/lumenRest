@@ -100,6 +100,14 @@ enum L10n {
         current == .zhHans ? ["办公", "护眼", "夜间", "暗室"] : ["Office", "Comfort", "Night", "Dark"]
     }
     static func onboardingProgress(_ step: Int) -> String { tr("步骤 \(step + 1)/3", "Step \(step + 1)/3") }
+    static func onboardingActionHint(_ step: Int) -> String {
+        switch step {
+        case 0: return tr("切换节律预设，继续下一步", "Choose a rhythm preset to continue")
+        case 1: return tr("拖动滑块或选择情景，预览护眼色彩", "Drag a slider or tap a scene to preview")
+        default: return tr("点高亮的「立即休息」试一次", "Click the highlighted Start break button")
+        }
+    }
+    static var onboardingLocate: String { tr("定位高亮目标", "Scroll to the highlighted control") }
     static var onboardingBack: String { tr("上一步", "Back") }
     static var onboardingNext: String { tr("下一步", "Next") }
     static var onboardingSkip: String { tr("跳过引导", "Skip setup") }
@@ -273,8 +281,8 @@ enum L10n {
     }
 
     static var onboardingSteps: [(title: String, body: String)] {
-        [(onboardingEyeShieldTitle, onboardingEyeShieldBody),
-         (onboardingRhythmTitle, onboardingRhythmBody),
+        [(onboardingRhythmTitle, onboardingRhythmBody),
+         (onboardingEyeShieldTitle, onboardingEyeShieldBody),
          (onboardingBreakTitle, onboardingBreakBody)]
     }
 

@@ -42,27 +42,43 @@ private final class RhythmProgressView: NSView {
 }
 
 private final class OnboardingBannerView: NSView {
-    private let progress = CapsuleActionButton()
+    private let progress = label(size: 11, weight: .semibold, color: .secondaryLabelColor)
+    private let dots = (0..<3).map { _ in NSView() }
+    private var dotWidths: [NSLayoutConstraint] = []
+    private var step = 0
     private let title = label(size: 13, weight: .semibold)
     private let body = NSTextField(wrappingLabelWithString: "")
+    private let hint = CapsuleActionButton()
     private let back = CapsuleActionButton()
     private let advance = CapsuleActionButton(emphasized: true)
     private let skip = ActionButton("") {}
 
-    init(onBack: @escaping () -> Void, onAdvance: @escaping () -> Void, onSkip: @escaping () -> Void) {
+    init(onBack: @escaping () -> Void, onAdvance: @escaping () -> Void,
+         onSkip: @escaping () -> Void, onFocus: @escaping () -> Void) {
         super.init(frame: .zero)
-        progress.isEnabled = false
         back.actionHandler = onBack
         advance.actionHandler = onAdvance
         skip.actionHandler = onSkip
         skip.controlSize = .small
         skip.bezelStyle = .inline
+        hint.actionHandler = onFocus
+        hint.image = symbolImage("arrow.down.circle.fill", size: 12, color: .controlAccentColor)
+        hint.imagePosition = .imageLeading
+        hint.alignment = .left
         body.font = .systemFont(ofSize: 11)
         body.textColor = .secondaryLabelColor
-        let header = stack([progress, NSView(), skip], axis: .horizontal)
-        let footer = stack([NSView(), back, advance], axis: .horizontal, spacing: 5)
-        let column = stack([header, title, body, footer], spacing: 5)
-        column.alignment = .width
+        body.heightAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
+        let indicators = stack(dots, axis: .horizontal, spacing: 3)
+        dotWidths = dots.map { dot in
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = 2.5
+            dot.heightAnchor.constraint(equalToConstant: 5).isActive = true
+            return dot.widthAnchor.constraint(equalToConstant: 5)
+        }
+        NSLayoutConstraint.activate(dotWidths)
+        let header = stack([indicators, progress, flexibleSpacer(), skip], axis: .horizontal)
+        let footer = stack([flexibleSpacer(), back, advance], axis: .horizontal, spacing: 5)
+        let column = fullWidthStack([header, title, body, hint, footer], spacing: 4)
         let card = HIGCardView(tint: .controlAccentColor)
         pin(column, inside: card, horizontal: 10, vertical: 8)
         pin(card, inside: self, horizontal: 0, vertical: 0)
@@ -72,13 +88,30 @@ private final class OnboardingBannerView: NSView {
 
     func update(step: Int) {
         let copy = L10n.onboardingSteps[step]
-        progress.title = L10n.onboardingProgress(step)
+        self.step = step
+        progress.stringValue = L10n.onboardingProgress(step)
         title.stringValue = copy.title
         body.stringValue = copy.body
+        hint.title = L10n.onboardingActionHint(step)
+        hint.toolTip = L10n.onboardingLocate
+        hint.setAccessibilityLabel(hint.title + " · " + L10n.onboardingLocate)
         back.title = L10n.onboardingBack
         back.isHidden = step == 0
         advance.title = step == 2 ? L10n.onboardingDone : L10n.onboardingNext
         skip.title = L10n.onboardingSkip
+        updateIndicators()
+    }
+
+    override func viewDidChangeEffectiveAppearance() { updateIndicators() }
+
+    private func updateIndicators() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            for (index, width) in dotWidths.enumerated() {
+                width.constant = index == step ? 12 : 5
+                dots[index].layer?.backgroundColor = (index == step ? NSColor.controlAccentColor
+                    : NSColor.secondaryLabelColor.withAlphaComponent(0.32)).cgColor
+            }
+        }
     }
 }
 
@@ -93,13 +126,20 @@ final class PopoverViewController: NSViewController {
 
     var onCommand: (Command) -> Void = { _ in }
     var onSizeChange: (NSSize) -> Void = { _ in }
-    private let content = stack([], spacing: 8)
+    static let width: CGFloat = 336
+    private let content = fullWidthStack([])
+    private let scroll = NSScrollView()
+    private let document = PopoverDocumentView()
+    private let policyCard = HIGCardView()
+    private var footer: NSStackView?
+    private var bannerHeight: NSLayoutConstraint?
+    private var smokeHeightLimit: CGFloat?
     private let stateLabel = label(size: 12, weight: .semibold, color: .secondaryLabelColor)
     private let stateIcon = IconBadgeView("eye", color: .systemIndigo, size: 26)
     private let time = label(size: 34, weight: .light, digits: true)
     private let progress = RhythmProgressView()
     private let notice = NSTextField(wrappingLabelWithString: "")
-    private let stats = label(size: 11, color: .secondaryLabelColor, digits: true)
+    private let stats = NSTextField(wrappingLabelWithString: "")
     private let warningText = NSTextField(wrappingLabelWithString: "")
     private let emergencyText = NSTextField(wrappingLabelWithString: "")
     private let warningCard = HIGCardView(tint: .systemOrange)
@@ -111,7 +151,7 @@ final class PopoverViewController: NSViewController {
     private let breakButton = CapsuleActionButton(emphasized: true)
     private let customToggle = CapsuleActionButton()
     private var customExpanded = true
-    private let customInputs = stack([], spacing: 4)
+    private let customInputs = fullWidthStack([], spacing: 4)
     private let focusMinutes = NSTextField(string: "20")
     private let breakSeconds = NSTextField(string: "20")
     private let validation = NSTextField(wrappingLabelWithString: "")
@@ -142,26 +182,48 @@ final class PopoverViewController: NSViewController {
         guard let self = self else { return }
         self.onCommand(.onboardingStep(self.onboardingStep - 1))
     }, onAdvance: { [weak self] in self?.advanceOnboarding() },
-       onSkip: { [weak self] in self?.onCommand(.completeOnboarding) })
+       onSkip: { [weak self] in self?.onCommand(.completeOnboarding) },
+       onFocus: { [weak self] in self?.focusOnboardingTarget(replayPulse: true) })
 
     override func loadView() {
         let material = glass(.popover)
         material.blendingMode = .withinWindow
+        material.frame.size = NSSize(width: Self.width, height: 400)
         view = material
-        let scroll = NSScrollView()
-        let document = PopoverDocumentView()
         document.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = document
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
-        pin(scroll, inside: material, horizontal: 0, vertical: 0)
-        content.alignment = .width
-        pin(content, inside: document, horizontal: 14, vertical: 14)
-        document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
+        onboarding.translatesAutoresizingMaskIntoConstraints = false
+        // Keep the banner's internal fitting height independent of its reserved space.
+        let bannerContainer = NSView()
+        bannerContainer.translatesAutoresizingMaskIntoConstraints = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        material.addSubview(bannerContainer)
+        bannerContainer.addSubview(onboarding)
+        material.addSubview(scroll)
 
-        [onboarding, hero, warningCard, eyeCard].forEach(content.addArrangedSubview)
+        let bannerHeight = bannerContainer.heightAnchor.constraint(equalToConstant: 0)
+        self.bannerHeight = bannerHeight
+        NSLayoutConstraint.activate([
+            bannerContainer.topAnchor.constraint(equalTo: material.topAnchor),
+            bannerContainer.leadingAnchor.constraint(equalTo: material.leadingAnchor, constant: 14),
+            bannerContainer.trailingAnchor.constraint(equalTo: material.trailingAnchor, constant: -14),
+            bannerHeight,
+            onboarding.topAnchor.constraint(equalTo: bannerContainer.topAnchor, constant: 14),
+            onboarding.leadingAnchor.constraint(equalTo: bannerContainer.leadingAnchor),
+            onboarding.trailingAnchor.constraint(equalTo: bannerContainer.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: bannerContainer.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: material.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: material.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: material.bottomAnchor),
+            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
+        ])
+        pin(content, inside: document, horizontal: 14, vertical: 14)
+
+        [hero, warningCard, eyeCard].forEach(content.addFullWidthSubview)
         onboarding.isHidden = true
         buildHero()
         buildWarning()
@@ -178,9 +240,9 @@ final class PopoverViewController: NSViewController {
         let status = stack([stack([stateIcon, stateLabel], axis: .horizontal, spacing: 5), time], spacing: 0)
         status.alignment = .leading
         stateLabel.lineBreakMode = .byTruncatingTail
-        let actions = stack([breakButton, pauseButton], spacing: 4)
-        actions.alignment = .width
-        let heroRow = stack([status, NSView(), actions], axis: .horizontal, spacing: 5)
+        stateLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let actions = fullWidthStack([breakButton, pauseButton], spacing: 4)
+        let heroRow = stack([status, flexibleSpacer(), actions], axis: .horizontal, spacing: 5)
         progress.heightAnchor.constraint(equalToConstant: 4).isActive = true
 
         for field in [focusMinutes, breakSeconds] {
@@ -201,9 +263,8 @@ final class PopoverViewController: NSViewController {
         let presetRow = row({ L10n.rhythmPreset }, preset, symbol: "timer")
         presetRow.addArrangedSubview(customToggle)
         let apply = localizedButton({ L10n.applyDuration }) { [weak self] in self?.applyCustom() }
-        customInputs.alignment = .width
         [row({ L10n.focusMinutes }, focusMinutes), row({ L10n.breakSeconds }, breakSeconds), apply, validation]
-            .forEach(customInputs.addArrangedSubview)
+            .forEach(customInputs.addFullWidthSubview)
         fill(hero, [heroRow, progress, presetRow, customInputs])
     }
 
@@ -214,6 +275,7 @@ final class PopoverViewController: NSViewController {
         resumeColor.actionHandler = { [weak self] in self?.onCommand(.resumeColor) }
         for view in [warningText, emergencyText] {
             view.font = .systemFont(ofSize: 11, weight: .medium)
+            view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
         localizers.append { [warningText, emergencyText] in
             warningText.stringValue = L10n.nightShiftConflict
@@ -221,6 +283,9 @@ final class PopoverViewController: NSViewController {
         }
         let messages = stack([emergencyText, resumeColor, warningText, nightActions], spacing: 4)
         messages.alignment = .leading
+        for label in [emergencyText, warningText] {
+            label.widthAnchor.constraint(equalTo: messages.widthAnchor).isActive = true
+        }
         let badge = IconBadgeView("exclamationmark.triangle.fill", color: .systemOrange)
         fill(warningCard, [stack([badge, messages], axis: .horizontal, spacing: 7)])
     }
@@ -259,17 +324,19 @@ final class PopoverViewController: NSViewController {
         connect(fullscreen, { L10n.compactFullscreenOptions }, #selector(changeFullscreen))
         connect(background, { L10n.backgroundOptions }, #selector(changeBackground))
         connect(statusBar, { L10n.statusBarOptions }, #selector(changeStatusBar))
-        let card = HIGCardView()
-        fill(card, [row({ L10n.breakMode }, enforcement, symbol: "moon"),
+        fill(policyCard, [row({ L10n.breakMode }, enforcement, symbol: "moon"),
                     row({ L10n.fullscreenPolicy }, fullscreen, symbol: "macwindow"),
                     row({ L10n.backgroundStyle }, background, symbol: "photo"),
                     row({ L10n.statusBarStyle }, statusBar, symbol: "menubar.rectangle")])
-        content.addArrangedSubview(card)
+        content.addFullWidthSubview(policyCard)
     }
 
     private func buildFooter() {
+        stats.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        stats.textColor = .secondaryLabelColor
         stats.maximumNumberOfLines = 2
-        content.addArrangedSubview(stats)
+        stats.alignment = .left
+        content.addFullWidthSubview(stats)
         languageButton.image = symbolImage("globe", size: 12)
         languageButton.imagePosition = .imageLeading
         languageButton.actionHandler = { [weak self] in self?.showLanguageMenu() }
@@ -280,7 +347,9 @@ final class PopoverViewController: NSViewController {
             [weak self] in self?.onCommand(.openPreferences)
         }
         let quit = localizedButton({ L10n.quitShort }, symbol: "power") { [weak self] in self?.onCommand(.quit) }
-        content.addArrangedSubview(stack([languageButton, guide, NSView(), preferences, quit], axis: .horizontal, spacing: 3))
+        let footer = stack([languageButton, guide, flexibleSpacer(), preferences, quit], axis: .horizontal, spacing: 3)
+        self.footer = footer
+        content.addFullWidthSubview(footer)
     }
 
     func relocalize() {
@@ -361,16 +430,178 @@ final class PopoverViewController: NSViewController {
         emergencyText.isHidden = !emergency
         resumeColor.isHidden = !emergency
 
-        let wasVisible = onboardingVisible
+        let guideChanged = onboardingVisible != !settings.hasCompletedOnboarding
+            || self.onboardingStep != onboardingStep
         onboardingVisible = !settings.hasCompletedOnboarding
         self.onboardingStep = onboardingStep
-        onboarding.update(step: onboardingStep)
-        onboarding.isHidden = !onboardingVisible
-        eyeCard.setHighlighted(onboardingVisible && onboardingStep == 0)
-        hero.setHighlighted(onboardingVisible && onboardingStep == 1)
-        breakButton.setOnboardingHighlight(onboardingVisible && onboardingStep == 2)
-        _ = wasVisible
+        if guideChanged {
+            onboarding.update(step: onboardingStep)
+            onboarding.isHidden = !onboardingVisible
+        }
+        updateSpotlight(animated: guideChanged)
         resize()
+        if guideChanged && onboardingVisible { focusOnboardingTarget() }
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        focusOnboardingTarget()
+    }
+
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        hero.setHighlighted(false)
+        eyeCard.setHighlighted(false)
+        breakButton.setOnboardingHighlight(false)
+    }
+
+    private func updateSpotlight(animated: Bool) {
+        hero.setHighlighted(onboardingVisible && onboardingStep == 0, pulsing: true)
+        eyeCard.setHighlighted(onboardingVisible && onboardingStep == 1, pulsing: true)
+        breakButton.setOnboardingHighlight(onboardingVisible && onboardingStep == 2)
+
+        guard animated else { return }
+        let dimmed: CGFloat = onboardingVisible ? 0.42 : 1
+        let canAnimate = view.window?.isVisible == true
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = canAnimate ? 0.18 : 0
+            for (target, alpha) in [(hero as NSView, onboardingStep == 1 ? dimmed : 1),
+                                    (eyeCard as NSView, onboardingStep == 1 ? 1 : dimmed),
+                                    (policyCard as NSView, dimmed), (stats as NSView, dimmed)] {
+                target.animator().alphaValue = alpha
+            }
+            footer?.animator().alphaValue = dimmed
+        }
+    }
+
+    private var onboardingTarget: NSView { onboardingStep == 1 ? eyeCard : hero }
+
+    private func focusOnboardingTarget(replayPulse: Bool = false) {
+        guard onboardingVisible else { return }
+        view.layoutSubtreeIfNeeded()
+        let clip = scroll.contentView
+        let viewport = clip.bounds
+        guard viewport.height > 0 else { return }
+        var target = onboardingTarget.convert(onboardingTarget.bounds, to: document)
+        if onboardingStep == 2 && target.height + 16 > viewport.height {
+            target = breakButton.convert(breakButton.bounds, to: document)
+        }
+        let padded = target.insetBy(dx: 0, dy: -8)
+        let minY = padded.minY
+        let maxY = padded.maxY - viewport.height
+        let desiredY = min(minY, max(viewport.minY, maxY))
+        let destination = clip.constrainBoundsRect(NSRect(x: 0, y: desiredY,
+                                                          width: viewport.width, height: viewport.height)).origin
+        let animated = view.window?.isVisible == true
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if abs(destination.y - viewport.minY) > 0.5 {
+            if animated {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.22
+                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    clip.animator().setBoundsOrigin(destination)
+                }
+            } else {
+                clip.scroll(to: destination)
+            }
+            scroll.reflectScrolledClipView(clip)
+        }
+        if replayPulse {
+            switch onboardingStep {
+            case 0: hero.setHighlighted(true, pulsing: true, restartPulse: true)
+            case 1: eyeCard.setHighlighted(true, pulsing: true, restartPulse: true)
+            default: breakButton.setOnboardingHighlight(true, restartPulse: true)
+            }
+        }
+    }
+
+    var smokeCustomExpanded: Bool { !customInputs.isHidden }
+    var smokeScrollOffset: CGFloat { scroll.contentView.bounds.minY }
+    func smokeLimitHeight(_ height: CGFloat) {
+        smokeHeightLimit = height
+        resize()
+        focusOnboardingTarget()
+    }
+    func smokeSelectPreset(at index: Int) {
+        preset.selectItem(at: index)
+        changePreset()
+    }
+    func smokeApplyCustomPreset() { applyCustom() }
+    func smokeSelectScene() { sceneButtons[1].performClick(nil) }
+
+    func smokeLayoutIssues() -> [String] {
+        view.layoutSubtreeIfNeeded()
+        var issues: [String] = []
+        func inside(_ child: NSView, _ parent: NSView) -> Bool {
+            // AppKit control frames include cell margins outside the visual alignment rect.
+            let rect = child.alignmentRect(forFrame: child.frame)
+            return rect.width >= 0 && rect.minX >= parent.bounds.minX - 0.5
+                && rect.maxX <= parent.bounds.maxX + 0.5
+        }
+
+        func checkRows(in parent: NSView) {
+            for child in parent.subviews where !child.isHidden {
+                if !inside(child, parent) { issues.append("horizontal overflow in \(type(of: child)) \(child.frame)") }
+                if child is NSStackView { checkRows(in: child) }
+            }
+        }
+
+        if abs(view.bounds.width - Self.width) > 0.5 || scroll.bounds.height <= 0 {
+            issues.append("incorrect popover size \(view.bounds) or empty scroll viewport")
+        }
+        for card in [hero, eyeCard, policyCard] {
+            let left = card.frame.minX - content.bounds.minX
+            let right = content.bounds.maxX - card.frame.maxX
+            if !inside(card, content) || abs(left) > 0.5 || abs(right) > 0.5 {
+                issues.append("card does not fill the column: \(card.frame) inside \(content.bounds)")
+            }
+            checkRows(in: card)
+        }
+        for button in sceneButtons where button.frame.width + 0.5 < button.intrinsicContentSize.width {
+            issues.append("scene title truncated: \(button.title)")
+        }
+        let statsRect = stats.alignmentRect(forFrame: stats.frame)
+        let statsFrame = stats.convert(stats.bounds, to: document)
+        if !inside(stats, content) || abs(statsRect.minX - content.bounds.minX) > 0.5 || stats.alignment != .left
+            || statsFrame.minX < 0 || statsFrame.maxX > document.bounds.maxX + 0.5 {
+            issues.append("stats shifted from the left edge")
+        }
+
+        let scrollFrame = scroll.convert(scroll.bounds, to: view)
+        if onboardingVisible {
+            let banner = onboarding.convert(onboarding.bounds, to: view)
+            if onboarding.isHidden || !inside(onboarding, view) || banner.height <= 0
+                || banner.minY < scrollFrame.maxY - 0.5 || banner.maxY > view.bounds.maxY + 0.5 {
+                issues.append("banner is outside the fixed header: \(banner), scroll: \(scrollFrame)")
+            }
+            onboarding.subviews.forEach { checkRows(in: $0) }
+            let viewport = scroll.contentView.documentVisibleRect
+            let target = onboardingTarget.convert(onboardingTarget.bounds, to: document)
+            let required = onboardingStep == 2 && target.height + 16 > viewport.height
+                ? breakButton.convert(breakButton.bounds, to: document) : target
+            if required.height + 16 <= viewport.height && !viewport.insetBy(dx: -0.5, dy: 7.5).contains(required) {
+                issues.append("onboarding target \(required) is outside the padded viewport \(viewport)")
+            }
+        } else if !onboarding.isHidden || abs(scrollFrame.maxY - view.bounds.maxY) > 0.5 {
+            issues.append("hidden banner left space above the scroll view")
+        }
+
+        let shown = onboardingVisible
+        if hero.isHighlighted != (shown && onboardingStep == 0)
+            || eyeCard.isHighlighted != (shown && onboardingStep == 1)
+            || breakButton.onboardingHighlight != (shown && onboardingStep == 2) {
+            issues.append("incorrect onboarding highlight")
+        }
+        let dimmed: CGFloat = shown ? 0.42 : 1
+        let targets: [(NSView, CGFloat)] = [(hero, onboardingStep == 1 ? dimmed : 1),
+                                           (eyeCard, onboardingStep == 1 ? 1 : dimmed),
+                                           (policyCard, dimmed), (stats, dimmed), (warningCard, 1)]
+        if targets.contains(where: { abs($0.0.alphaValue - $0.1) > 0.02 })
+            || abs((footer?.alphaValue ?? 0) - dimmed) > 0.02 {
+            issues.append("incorrect spotlight opacity")
+        }
+        return issues
     }
 
     func report(_ message: (() -> String)?) { noticeOverride = message }
@@ -383,8 +614,15 @@ final class PopoverViewController: NSViewController {
     func skipOnboarding() { onCommand(.completeOnboarding) }
 
     private func resize() {
-        let limit = (primaryScreen?.visibleFrame.height ?? 740) - 50
-        onSizeChange(NSSize(width: 336, height: min(limit, ceil(content.fittingSize.height) + 28)))
+        view.layoutSubtreeIfNeeded()
+        let banner = onboardingVisible ? ceil(onboarding.fittingSize.height) + 14 : 0
+        if bannerHeight?.constant != banner { bannerHeight?.constant = banner }
+        let limit = (view.window?.screen ?? primaryScreen)?.visibleFrame.height ?? 740
+        let height = min(smokeHeightLimit ?? limit - 50, banner + ceil(content.fittingSize.height) + 28)
+        let size = NSSize(width: Self.width, height: height)
+        if view.window == nil, view.frame.size != size { view.setFrameSize(size) }
+        onSizeChange(size)
+        view.layoutSubtreeIfNeeded()
     }
 
     private func connect(_ menu: NSPopUpButton, _ items: @escaping () -> [String], _ action: Selector) {
@@ -396,9 +634,7 @@ final class PopoverViewController: NSViewController {
     }
 
     private func fill(_ card: HIGCardView, _ rows: [NSView]) {
-        let column = stack(rows, spacing: 5)
-        column.alignment = .width
-        pin(column, inside: card, horizontal: 10, vertical: 8)
+        pin(fullWidthStack(rows, spacing: 5), inside: card, horizontal: 10, vertical: 8)
     }
 
     private func row(_ title: @escaping () -> String, _ control: NSView,
@@ -408,10 +644,11 @@ final class PopoverViewController: NSViewController {
             caption.stringValue = title()
             control.setAccessibilityLabel(title())
         }
+        caption.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         var views: [NSView] = []
         if let badge = badge { views.append(badge) }
         if let symbol = symbol { views.append(makeIcon(symbol)) }
-        views += [caption, NSView(), control]
+        views += [caption, flexibleSpacer(), control]
         return stack(views, axis: .horizontal, spacing: 5)
     }
 
@@ -471,10 +708,7 @@ final class PopoverViewController: NSViewController {
         let builtIn: [RhythmPreset] = [.twentyTwentyTwenty, .pomodoro, .deepWork]
         let index = preset.indexOfSelectedItem
         if builtIn.indices.contains(index) { onCommand(.preset(builtIn[index])) }
-        if index == 3 {
-            customExpanded = true
-            if onboardingVisible && onboardingStep == 1 { advanceOnboarding() }
-        }
+        if index == 3 { customExpanded = true }
         updateCustomVisibility()
         resize()
     }

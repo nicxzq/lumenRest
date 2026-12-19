@@ -78,6 +78,51 @@ func stack(_ views: [NSView], axis: NSUserInterfaceLayoutOrientation = .vertical
     return stack
 }
 
+func flexibleSpacer() -> NSView {
+    let spacer = NSView()
+    for axis: NSLayoutConstraint.Orientation in [.horizontal, .vertical] {
+        spacer.setContentHuggingPriority(.init(1), for: axis)
+        spacer.setContentCompressionResistancePriority(.init(1), for: axis)
+    }
+    return spacer
+}
+
+func fullWidthStack(_ views: [NSView], spacing: CGFloat = 8) -> NSStackView {
+    let column = stack([], spacing: spacing)
+    column.alignment = .leading
+    views.forEach(column.addFullWidthSubview)
+    return column
+}
+
+extension NSStackView {
+    func addFullWidthSubview(_ view: NSView) {
+        if let label = view as? NSTextField, label.cell?.wraps == true {
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
+        addArrangedSubview(view)
+        view.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+    }
+}
+
+private func updateBorderPulse(for view: NSView, active: Bool, restart: Bool = false) {
+    guard let layer = view.layer else { return }
+    let key = "onboardingBorderPulse"
+    guard active, !view.isHiddenOrHasHiddenAncestor, view.window != nil,
+          !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        layer.removeAnimation(forKey: key)
+        return
+    }
+    guard restart || layer.animation(forKey: key) == nil else { return }
+    let pulse = CABasicAnimation(keyPath: "borderWidth")
+    pulse.fromValue = restart ? 4.0 : 2.0
+    pulse.toValue = restart ? 2.0 : 4.0
+    pulse.duration = 1.05
+    pulse.autoreverses = true
+    pulse.repeatCount = .infinity
+    pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+    layer.add(pulse, forKey: key)
+}
+
 func pin(_ child: NSView, inside parent: NSView, horizontal: CGFloat, vertical: CGFloat) {
     child.translatesAutoresizingMaskIntoConstraints = false
     parent.addSubview(child)
@@ -112,7 +157,8 @@ func symbolImage(_ name: String, size: CGFloat, weight: NSFont.Weight = .medium,
 
 final class HIGCardView: NSView {
     private let tint: NSColor?
-    private var highlighted = false
+    private(set) var isHighlighted = false
+    private var pulsing = false
 
     init(tint: NSColor? = nil) {
         self.tint = tint
@@ -125,10 +171,22 @@ final class HIGCardView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func setHighlighted(_ highlighted: Bool) {
-        guard self.highlighted != highlighted else { return }
-        self.highlighted = highlighted
-        updateLayerColors()
+    func setHighlighted(_ highlighted: Bool, pulsing: Bool = false, restartPulse: Bool = false) {
+        if isHighlighted != highlighted {
+            isHighlighted = highlighted
+            updateLayerColors()
+        }
+        self.pulsing = highlighted && pulsing
+        updateBorderPulse(for: self, active: self.pulsing, restart: restartPulse)
+    }
+
+    override var isHidden: Bool {
+        didSet { updateBorderPulse(for: self, active: pulsing) }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateBorderPulse(for: self, active: pulsing)
     }
 
     override var wantsUpdateLayer: Bool { true }
@@ -138,9 +196,9 @@ final class HIGCardView: NSView {
     private func updateLayerColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = (tint?.withAlphaComponent(0.10) ?? NSColor.labelColor.withAlphaComponent(0.055)).cgColor
-            layer?.borderColor = (highlighted ? NSColor.controlAccentColor.withAlphaComponent(0.68)
+            layer?.borderColor = (isHighlighted ? NSColor.controlAccentColor.withAlphaComponent(0.88)
                                               : NSColor.separatorColor.withAlphaComponent(0.22)).cgColor
-            layer?.borderWidth = highlighted ? 1.6 : 1
+            layer?.borderWidth = isHighlighted ? 2 : 1
         }
     }
 }
@@ -225,16 +283,27 @@ final class CapsuleActionButton: ActionButton {
     required init?(coder: NSCoder) { nil }
 
     private var emphasized = false
-    private var onboardingHighlight = false
+    private(set) var onboardingHighlight = false
 
     override var isEnabled: Bool {
         didSet { updateLayerColors() }
     }
 
-    func setOnboardingHighlight(_ highlighted: Bool) {
-        guard onboardingHighlight != highlighted else { return }
-        onboardingHighlight = highlighted
-        updateLayerColors()
+    func setOnboardingHighlight(_ highlighted: Bool, restartPulse: Bool = false) {
+        if onboardingHighlight != highlighted {
+            onboardingHighlight = highlighted
+            updateLayerColors()
+        }
+        updateBorderPulse(for: self, active: highlighted, restart: restartPulse)
+    }
+
+    override var isHidden: Bool {
+        didSet { updateBorderPulse(for: self, active: onboardingHighlight) }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateBorderPulse(for: self, active: onboardingHighlight)
     }
 
     func setEmphasized(_ emphasized: Bool) {
@@ -259,7 +328,7 @@ final class CapsuleActionButton: ActionButton {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let color: NSColor = emphasized ? .controlAccentColor : .labelColor.withAlphaComponent(0.07)
             layer?.backgroundColor = color.withAlphaComponent(isEnabled ? color.alphaComponent : color.alphaComponent * 0.45).cgColor
-            layer?.borderWidth = onboardingHighlight ? 1.6 : 0
+            layer?.borderWidth = onboardingHighlight ? 2 : 0
             layer?.borderColor = onboardingHighlight ? NSColor.white.withAlphaComponent(0.85).cgColor : nil
         }
     }

@@ -304,14 +304,15 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self
-        popover.contentViewController = console
         console.onSizeChange = { [weak popover] size in
             guard let popover = popover, popover.contentSize != size else { return }
             popover.contentSize = size
         }
         console.onCommand = { [weak self] in self?.command($0) }
+        popover.contentViewController = console
         self.popover = popover
         render()
+        console.view.layoutSubtreeIfNeeded()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         console.view.window?.makeKey()
     }
@@ -395,20 +396,21 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         switch command {
         case .preset(let preset):
             next.preset = preset
-            if onboardingStep == 1 && !next.hasCompletedOnboarding { onboardingStep = 2 }
+            if onboardingStep == 0 && !next.hasCompletedOnboarding { onboardingStep = 1 }
         case .eyeShield(let enabled):
             next.eyeShieldConfig.isEnabled = enabled
         case .kelvin(let kelvin):
             next.eyeShieldConfig.mode = .manual(kelvin: kelvin, brightness: desiredColor.brightness)
-            if onboardingStep == 0 && !next.hasCompletedOnboarding { onboardingStep = 1 }
+            if onboardingStep == 1 && !next.hasCompletedOnboarding { onboardingStep = 2 }
         case .brightness(let brightness):
             next.eyeShieldConfig.mode = .manual(kelvin: desiredColor.kelvin, brightness: brightness)
-            if onboardingStep == 0 && !next.hasCompletedOnboarding { onboardingStep = 1 }
+            if onboardingStep == 1 && !next.hasCompletedOnboarding { onboardingStep = 2 }
         case .scene(let kelvin, let brightness):
             next.eyeShieldConfig.mode = .manual(kelvin: kelvin, brightness: brightness)
-            if onboardingStep == 0 && !next.hasCompletedOnboarding { onboardingStep = 1 }
+            if onboardingStep == 1 && !next.hasCompletedOnboarding { onboardingStep = 2 }
         case .schedule(let index):
             next.applyEyeShieldScheduleKind(index, fallbackManual: (desiredColor.kelvin, desiredColor.brightness))
+            if onboardingStep == 1 && !next.hasCompletedOnboarding { onboardingStep = 2 }
         case .enforcement(let mode):
             next.arbiterConfig.enforcementMode = mode
         case .fullscreen(let policy):
@@ -691,7 +693,8 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var smokeOverlayPanelIDs: Set<ObjectIdentifier> { overlay.panelIDs }
     var smokeDisplayedBackground: BreakBackgroundStyle? { overlay.displayedBackground }
     func smokeSetOnboarding(completed: Bool) { command(completed ? .completeOnboarding : .revisitOnboarding) }
-    func smokeAdvanceOnboarding() { console?.advanceOnboarding() }
+    var smokeConsole: PopoverViewController? { console }
+    func smokeSelectLanguage(_ language: AppLanguage) { command(.language(language)) }
     func smokeSkipOnboarding() { console?.skipOnboarding() }
     func smokeSetBackground(_ style: BreakBackgroundStyle) { command(.background(style)) }
     func smokeImportWallpaper(url: URL) throws { try importWallpaper(url) }
