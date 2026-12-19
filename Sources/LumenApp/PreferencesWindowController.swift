@@ -7,6 +7,136 @@ private final class PreferencesDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
+private final class SidebarRowView: NSView {
+    private let badge: IconBadgeView
+    private let titleField = label(size: 12, weight: .medium)
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false
+    private var isPressed = false
+    var onSelect: () -> Void = {}
+
+    var isSelected = false {
+        didSet {
+            setAccessibilityValue(isSelected ? 1 : 0)
+            updateLayerColors()
+        }
+    }
+
+    var title: String {
+        get { titleField.stringValue }
+        set {
+            titleField.stringValue = newValue
+            setAccessibilityLabel(newValue)
+            toolTip = newValue
+        }
+    }
+
+    var isTitleTruncated: Bool {
+        guard !titleField.stringValue.isEmpty else { return false }
+        return titleField.intrinsicContentSize.width > titleField.bounds.width + 0.5
+    }
+
+    init(symbol: String, color: NSColor, onSelect: @escaping () -> Void) {
+        self.badge = IconBadgeView(symbol, color: color, size: 20)
+        self.onSelect = onSelect
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.masksToBounds = true
+        heightAnchor.constraint(equalToConstant: 32).isActive = true
+
+        titleField.lineBreakMode = .byTruncatingTail
+        titleField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleField.translatesAutoresizingMaskIntoConstraints = false
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(badge)
+        addSubview(titleField)
+        NSLayoutConstraint.activate([
+            badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            badge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleField.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 8),
+            titleField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            titleField.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityValue(0)
+        updateLayerColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateLayerColors() }
+    override func viewDidChangeEffectiveAppearance() { updateLayerColors() }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+
+    override func accessibilityPerformPress() -> Bool {
+        onSelect()
+        return true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea = trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateLayerColors()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateLayerColors()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        updateLayerColors()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        if isPressed != inside {
+            isPressed = inside
+            updateLayerColors()
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        isPressed = false
+        updateLayerColors()
+        if inside { onSelect() }
+    }
+
+    private func updateLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            titleField.font = .systemFont(ofSize: 12, weight: isSelected ? .semibold : .medium)
+            titleField.textColor = isSelected ? .white : .labelColor
+            if isSelected {
+                let base = NSColor.controlAccentColor
+                let fill = isPressed ? (base.blended(withFraction: 0.16, of: .black) ?? base) : base
+                layer?.backgroundColor = fill.cgColor
+            } else if isPressed {
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.11).cgColor
+            } else if isHovered {
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.055).cgColor
+            } else {
+                layer?.backgroundColor = NSColor.clear.cgColor
+            }
+        }
+    }
+}
+
 final class PreferencesWindowController: NSWindowController, NSWindowDelegate, NSTabViewDelegate {
     var onChange: (LumenSettings, [UUID: DisplayCalibrationOffset]?) -> Void = { _, _ in }
     var onClose: () -> Void = {}
@@ -14,7 +144,8 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     var onRemoveWallpaper: () -> Void = {}
     var onRevisitOnboarding: () -> Void = {}
     private let wallpaperStore: WallpaperStore
-    private var sidebarLabels: [CapsuleActionButton] = []
+    private let sidebar = glass(.sidebar)
+    private var sidebarRows: [SidebarRowView] = []
     private var localizers: [(PreferencesWindowController) -> Void] = []
     private var startupError: Error?
     private var wallpaperError: Error?
@@ -38,6 +169,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     private var idleShortField: NSTextField?
     private var preBreakField: NSTextField?
     private var startupSwitch: NSSwitch?
+    private var cardColumns: [NSStackView] = []
 
     private struct OnlineDisplay: Equatable {
         let id: UUID
@@ -58,30 +190,46 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         let content = NSView()
         window.contentView = content
         tabs.tabViewType = .noTabsNoBorder
-        let sidebar = glass(.sidebar)
         sidebar.blendingMode = .withinWindow
-        sidebar.widthAnchor.constraint(equalToConstant: 178).isActive = true
+        sidebar.translatesAutoresizingMaskIntoConstraints = false
+        let divider = DividerView(vertical: true)
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        tabs.translatesAutoresizingMaskIntoConstraints = false
+        tabs.setContentHuggingPriority(.init(1), for: .horizontal)
+        tabs.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         let navigation = column([])
+        navigation.spacing = 4
         let icons = ["timer", "sun.max.fill", "app.badge.checkmark", "gearshape.fill"]
         let colors: [NSColor] = [.systemIndigo, .systemOrange, .systemPurple, .systemGray]
         for index in icons.indices {
             tabs.addTabViewItem(NSTabViewItem(identifier: index))
-            let button = CapsuleActionButton { [weak self] in self?.selectTab(at: index) }
-            button.alignment = .left
-            sidebarLabels.append(button)
-            navigation.addFullWidthSubview(stack([IconBadgeView(icons[index], color: colors[index]), button],
-                                                axis: .horizontal, spacing: 6))
+            let row = SidebarRowView(symbol: icons[index], color: colors[index]) { [weak self] in
+                self?.selectTab(at: index)
+            }
+            sidebarRows.append(row)
+            navigation.addFullWidthSubview(row)
         }
         navigation.translatesAutoresizingMaskIntoConstraints = false
         sidebar.addSubview(navigation)
+        content.addSubview(sidebar)
+        content.addSubview(divider)
+        content.addSubview(tabs)
         NSLayoutConstraint.activate([
-            navigation.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: 15),
-            navigation.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 9),
-            navigation.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -9)
+            sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            sidebar.topAnchor.constraint(equalTo: content.topAnchor),
+            sidebar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            sidebar.widthAnchor.constraint(equalToConstant: 202),
+            navigation.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: 14),
+            navigation.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 10),
+            navigation.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -10),
+            divider.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
+            divider.topAnchor.constraint(equalTo: content.topAnchor),
+            divider.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            tabs.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
+            tabs.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            tabs.topAnchor.constraint(equalTo: content.topAnchor),
+            tabs.bottomAnchor.constraint(equalTo: content.bottomAnchor)
         ])
-        let split = stack([sidebar, DividerView(vertical: true), tabs], axis: .horizontal, spacing: 0)
-        split.alignment = .height
-        pin(split, inside: content, horizontal: 0, vertical: 0)
         tabs.delegate = self
         loadTab(at: 0)
         relocalize()
@@ -94,9 +242,13 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     func open() {
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        window?.makeKey()
     }
 
-    func windowWillClose(_ notification: Notification) { onClose() }
+    func windowWillClose(_ notification: Notification) {
+        window?.contentView = nil
+        onClose()
+    }
 
     func selectTab(at index: Int) {
         guard (0..<tabs.numberOfTabViewItems).contains(index) else { return }
@@ -116,16 +268,15 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     private func updateSidebarSelection() {
-        for (index, button) in sidebarLabels.enumerated() {
-            button.setEmphasized(index == selectedTabIndex)
-            button.setAccessibilityValue(index == selectedTabIndex ? 1 : 0)
+        for (index, row) in sidebarRows.enumerated() {
+            row.isSelected = index == selectedTabIndex
         }
     }
 
     func relocalize() {
         window?.title = L10n.preferencesTitle
         for (index, title) in L10n.preferencesSections.enumerated() {
-            sidebarLabels[index].title = title
+            sidebarRows[index].title = title
             tabs.tabViewItem(at: index).label = title
         }
         localizers.forEach { $0(self) }
@@ -182,6 +333,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         startupNotice.isHidden = startupError == nil
         wallpaperNotice.stringValue = wallpaperError.map { L10n.wallpaperImportFailed($0.localizedDescription) } ?? ""
         wallpaperNotice.isHidden = wallpaperError == nil
+        updateDividers()
     }
 
     private func refresh() {
@@ -189,6 +341,26 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         refreshers.forEach { $0(self) }
         fullscreenList?.update(settings.excludedFullscreenBundleIDs)
         colorList?.update(settings.excludedColorBundleIDs)
+        updateDividers()
+    }
+
+    private func updateDividers() {
+        for column in cardColumns {
+            var sawVisibleContent = false
+            var pendingDivider: DividerView?
+            for view in column.arrangedSubviews {
+                if let divider = view as? DividerView {
+                    divider.isHidden = true
+                    if sawVisibleContent { pendingDivider = divider }
+                } else if !view.isHidden {
+                    if let divider = pendingDivider {
+                        divider.isHidden = false
+                        pendingDivider = nil
+                    }
+                    sawVisibleContent = true
+                }
+            }
+        }
     }
 
     private func edit(_ change: (inout LumenSettings) -> Void) {
@@ -212,7 +384,9 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
             let dividerRows = rows.enumerated().flatMap { index, row -> [NSView] in
                 index == 0 ? [row] : [DividerView(), row]
             }
-            pin(column(dividerRows), inside: card, horizontal: 11, vertical: 9)
+            let stackColumn = column(dividerRows)
+            cardColumns.append(stackColumn)
+            pin(stackColumn, inside: card, horizontal: 11, vertical: 9)
             form.addFullWidthSubview(card)
             rows.removeAll()
         }
@@ -229,7 +403,11 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     private func row(_ title: @autoclosure @escaping () -> String, _ control: NSControl, width: CGFloat = 92) -> NSView {
-        control.widthAnchor.constraint(greaterThanOrEqualToConstant: width).isActive = true
+        if control is NSTextField {
+            control.widthAnchor.constraint(equalToConstant: width).isActive = true
+        } else {
+            control.widthAnchor.constraint(greaterThanOrEqualToConstant: width).isActive = true
+        }
         let caption = NSTextField(wrappingLabelWithString: title())
         caption.font = .systemFont(ofSize: 13)
         localizers.append { _ in
@@ -653,9 +831,33 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
 
     func smokeLayoutIssues() -> [String] {
         window?.contentView?.layoutSubtreeIfNeeded()
-        guard let scroll = tabs.selectedTabViewItem?.view as? NSScrollView,
+        guard let content = window?.contentView,
+              let scroll = tabs.selectedTabViewItem?.view as? NSScrollView,
               let document = scroll.documentView else { return ["missing selected preference form"] }
         var issues: [String] = []
+
+        let expectedTabsWidth = content.bounds.width - sidebar.bounds.width - 1
+        if abs(tabs.bounds.width - expectedTabsWidth) > 1 {
+            issues.append("tabs width \(tabs.bounds.width) did not fill right pane \(expectedTabsWidth)")
+        }
+        if abs(document.bounds.width - scroll.contentView.bounds.width) > 1 {
+            issues.append("document width \(document.bounds.width) did not match scroll content \(scroll.contentView.bounds.width)")
+        }
+        if let form = document.subviews.first {
+            let expectedFormWidth = document.bounds.width - 36
+            if abs(form.bounds.width - expectedFormWidth) > 1 {
+                issues.append("form width \(form.bounds.width) did not fill document \(expectedFormWidth)")
+            }
+        }
+        let sidebarExpectedWidth = sidebar.bounds.width - 20
+        for (index, row) in sidebarRows.enumerated() {
+            if abs(row.bounds.width - sidebarExpectedWidth) > 1 {
+                issues.append("sidebar row \(index) width \(row.bounds.width) != \(sidebarExpectedWidth)")
+            }
+            if row.isTitleTruncated {
+                issues.append("sidebar row \(index) title truncated: \(row.title)")
+            }
+        }
 
         func check(_ parent: NSView) {
             for child in parent.subviews where !child.isHidden {
@@ -734,6 +936,7 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
     var onChange: (Set<String>) -> Void = { _ in }
 
     private let reserved: Set<String>
+    private let scroller = NSScrollView()
     private let table = NSTableView()
     private let input = NSTextField()
     private let notice = label(size: 11, color: .systemOrange)
@@ -745,7 +948,6 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
     init(reserved: Set<String> = []) {
         self.reserved = reserved
         super.init(frame: .zero)
-        let scroller = NSScrollView()
         scroller.hasVerticalScroller = true
         scroller.autohidesScrollers = true
         scroller.borderType = .bezelBorder
@@ -754,6 +956,8 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
 
         let idColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("BundleID"))
         idColumn.title = L10n.allowlistBundleID
+        idColumn.resizingMask = .autoresizingMask
+        idColumn.minWidth = 200
         table.addTableColumn(idColumn)
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.setAccessibilityLabel(L10n.allowlistBundleID)
@@ -797,6 +1001,21 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        let contentWidth = scroller.contentSize.width
+        if contentWidth > 0 {
+            if abs(table.frame.width - contentWidth) > 0.5 {
+                var frame = table.frame
+                frame.size.width = contentWidth
+                table.frame = frame
+            }
+            if let column = table.tableColumns.first, abs(column.width - contentWidth) > 1 {
+                table.sizeLastColumnToFit()
+            }
+        }
+    }
 
     func update(_ ids: Set<String>) {
         let sorted = ids.sorted()

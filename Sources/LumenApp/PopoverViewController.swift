@@ -27,7 +27,9 @@ private final class RhythmProgressView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        fillLayer.frame = CGRect(x: 0, y: 0, width: bounds.width * min(1, max(0, progress)), height: bounds.height)
+        let clamped = min(1, max(0, progress))
+        fillLayer.isHidden = clamped <= 0
+        fillLayer.frame = CGRect(x: 0, y: 0, width: bounds.width * clamped, height: bounds.height)
         CATransaction.commit()
     }
 
@@ -51,7 +53,7 @@ private final class OnboardingBannerView: NSView {
     private let hint = CapsuleActionButton()
     private let back = CapsuleActionButton()
     private let advance = CapsuleActionButton(emphasized: true)
-    private let skip = ActionButton("") {}
+    private let skip = CapsuleActionButton()
 
     init(onBack: @escaping () -> Void, onAdvance: @escaping () -> Void,
          onSkip: @escaping () -> Void, onFocus: @escaping () -> Void) {
@@ -59,8 +61,6 @@ private final class OnboardingBannerView: NSView {
         back.actionHandler = onBack
         advance.actionHandler = onAdvance
         skip.actionHandler = onSkip
-        skip.controlSize = .small
-        skip.bezelStyle = .inline
         hint.actionHandler = onFocus
         hint.image = symbolImage("arrow.down.circle.fill", size: 12, color: .controlAccentColor)
         hint.imagePosition = .imageLeading
@@ -186,8 +186,13 @@ final class PopoverViewController: NSViewController {
        onFocus: { [weak self] in self?.focusOnboardingTarget(replayPulse: true) })
 
     override func loadView() {
-        let material = glass(.popover)
-        material.blendingMode = .withinWindow
+        let material = NSVisualEffectView()
+        material.material = .popover
+        material.blendingMode = .behindWindow
+        material.state = .active
+        material.wantsLayer = true
+        material.layer?.cornerRadius = 12
+        material.layer?.masksToBounds = true
         material.frame.size = NSSize(width: Self.width, height: 400)
         view = material
         document.translatesAutoresizingMaskIntoConstraints = false

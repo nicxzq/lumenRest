@@ -4,7 +4,7 @@ import LumenDisplay
 import LumenSensors
 import UniformTypeIdentifiers
 
-final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppCoordinator: NSObject, NSApplicationDelegate {
     private let launchAgent: LaunchAgentManager
     private let smoke: Bool
     private let dryDisplay: Bool
@@ -21,8 +21,8 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let sensors: SensorHub
     private let display: DisplayController?
     private let status = StatusBarController()
-    private var popover: NSPopover?
-    private var console: PopoverViewController? { popover?.contentViewController as? PopoverViewController }
+    private var popoverPanel: PopoverPanel?
+    private var console: PopoverViewController? { popoverPanel?.console }
     private let capsule = PreBreakCapsuleController()
     private let blink = BlinkPromptController()
     private let overlay = BreakOverlayController()
@@ -203,7 +203,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func closePresentation() {
-        popover?.close()
+        closePopover()
         capsule.close()
         blink.close(animated: false)
         overlay.close(animated: false)
@@ -267,7 +267,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             if settings.blinkConfig.enabled && engine.isBlinkPromptActive { blink.show() } else { blink.close() }
             if case .onBreak(let kind, let remaining, let total, let presentation, let controls) = engine.phase {
-                popover?.close()
+                closePopover()
                 overlay.update(kind: kind, remaining: remaining, total: total, presentation: presentation,
                                controls: controls, date: clock.currentDate, calendar: clock.calendar,
                                backgroundStyle: settings.breakBackgroundStyle,
@@ -287,38 +287,38 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func togglePopover() {
-        if let popover = popover, popover.isShown { popover.close() }
+        if let panel = popoverPanel, panel.isVisible { closePopover() }
         else { showPopover() }
+    }
+
+    private func closePopover() {
+        guard let panel = popoverPanel else { return }
+        popoverPanel = nil
+        panel.dispose()
     }
 
     private func showPopover() {
         guard !sleeping, !locked, let button = status.button else { return }
         if case .onBreak = engine.phase { return }
-        if let popover = popover, popover.isShown {
-            console?.view.window?.makeKeyAndOrderFront(nil)
+        if let panel = popoverPanel, panel.isVisible {
+            panel.makeKeyAndOrderFront(nil)
             return
         }
 
-        let popover = NSPopover()
         let console = PopoverViewController()
-        popover.behavior = .transient
-        popover.animates = false
-        popover.delegate = self
-        console.onSizeChange = { [weak popover] size in
-            guard let popover = popover, popover.contentSize != size else { return }
-            popover.contentSize = size
+        let panel = PopoverPanel(console: console, anchor: button)
+        panel.onDismiss = { [weak self, weak panel] in
+            guard let self = self, let panel = panel, self.popoverPanel === panel else { return }
+            self.closePopover()
+        }
+        console.onSizeChange = { [weak panel] size in
+            panel?.updateSize(size)
         }
         console.onCommand = { [weak self] in self?.command($0) }
-        popover.contentViewController = console
-        self.popover = popover
+        popoverPanel = panel
         render()
         console.view.layoutSubtreeIfNeeded()
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        console.view.window?.makeKey()
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        if notification.object as? NSPopover === popover { popover = nil }
+        panel.show()
     }
 
     private var combinedStats: StatsStore {
@@ -429,8 +429,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onboardingStep = 0
             next.hasCompletedOnboarding = false
         case .openPreferences:
-            popover?.animates = false
-            popover?.close()
+            closePopover()
             openPreferences()
             return
         case .takeOver:
@@ -557,6 +556,11 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ])
         NSApp.mainMenu = menu
         NSApp.windowsMenu = windows
+        if let window = preferencesWindowController?.window, window.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.makeKey()
+        }
     }
 
     private func configureEmergencyReset() {
@@ -585,7 +589,10 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.command(.revisitOnboarding)
                 self?.showPopover()
             }
-            controller.onClose = { [weak self] in self?.preferencesWindowController = nil }
+            controller.onClose = { [weak self] in
+                self?.preferencesWindowController = nil
+                DispatchQueue.main.async { reclaimFreedMemory() }
+            }
             preferencesWindowController = controller
         }
         settings.launchAtLogin = launchAgent.isEnabled
@@ -692,6 +699,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     var smokeOverlayPanelIDs: Set<ObjectIdentifier> { overlay.panelIDs }
     var smokeDisplayedBackground: BreakBackgroundStyle? { overlay.displayedBackground }
+    var smokeOverlayLayoutIssues: [String] { overlay.smokeLayoutIssues() }
     func smokeSetOnboarding(completed: Bool) { command(completed ? .completeOnboarding : .revisitOnboarding) }
     var smokeConsole: PopoverViewController? { console }
     func smokeSelectLanguage(_ language: AppLanguage) { command(.language(language)) }
@@ -709,8 +717,104 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func smokeReset() { emergencyReset() }
     var smokeStatus: (popover: Bool, capsule: Bool, blink: Bool, blinkWindows: Int, overlays: Int,
                       visibleOverlays: Int, key: Bool, completed: Int) {
-        (popover?.isShown == true, capsule.isShowing, blink.isShowing, blink.windowCount, overlay.windowCount,
+        (popoverPanel?.isVisible == true, capsule.isShowing, blink.isShowing, blink.windowCount, overlay.windowCount,
          overlay.visibleCount, overlay.canReceiveEscape, engine.stats.currentDay.completedBreaks)
+    }
+}
+
+private final class PopoverPanel: NSPanel {
+    let console: PopoverViewController
+    private weak var anchor: NSView?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var resignObserver: NSObjectProtocol?
+    var onDismiss: () -> Void = {}
+
+    override var canBecomeKey: Bool { true }
+
+    init(console: PopoverViewController, anchor: NSView) {
+        self.console = console
+        self.anchor = anchor
+        super.init(contentRect: NSRect(origin: .zero, size: console.view.frame.size),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = .popUpMenu
+        collectionBehavior = [.transient, .ignoresCycle, .moveToActiveSpace]
+        isReleasedWhenClosed = false
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        hidesOnDeactivate = false
+        contentView = console.view
+    }
+
+    func show() {
+        updateSize(console.view.frame.size)
+        makeKeyAndOrderFront(nil)
+        makeKey()
+        installMonitors()
+    }
+
+    func updateSize(_ size: NSSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let origin = targetOrigin(for: size)
+        let target = NSRect(origin: origin, size: size)
+        if frame != target { setFrame(target, display: isVisible) }
+    }
+
+    func dispose() {
+        removeMonitors()
+        orderOut(nil)
+        contentView = nil
+        close()
+        reclaimFreedMemory()
+    }
+
+    private func targetOrigin(for size: NSSize) -> NSPoint {
+        guard let anchor = anchor, let buttonWindow = anchor.window else {
+            let visible = primaryScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+            return NSPoint(x: visible.maxX - size.width - 12, y: visible.maxY - size.height - 6)
+        }
+        let rect = buttonWindow.convertToScreen(anchor.convert(anchor.bounds, to: nil))
+        let screenFrame = buttonWindow.screen?.visibleFrame ?? primaryScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let x = min(max(screenFrame.minX + 8, rect.midX - size.width / 2), screenFrame.maxX - size.width - 8)
+        let y = max(screenFrame.minY + 8, rect.minY - size.height - 4)
+        return NSPoint(x: floor(x), y: floor(y))
+    }
+
+    private func installMonitors() {
+        removeMonitors()
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.onDismiss()
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            guard let self = self else { return event }
+            if event.type == .keyDown, event.keyCode == 53 {
+                self.onDismiss()
+                return nil
+            }
+            if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                if let eventWindow = event.window, eventWindow !== self, eventWindow !== self.anchor?.window,
+                   eventWindow.level.rawValue < self.level.rawValue {
+                    self.onDismiss()
+                }
+            }
+            return event
+        }
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.onDismiss()
+        }
+    }
+
+    private func removeMonitors() {
+        if let monitor = globalMonitor { NSEvent.removeMonitor(monitor); globalMonitor = nil }
+        if let monitor = localMonitor { NSEvent.removeMonitor(monitor); localMonitor = nil }
+        if let observer = resignObserver { NotificationCenter.default.removeObserver(observer); resignObserver = nil }
+    }
+
+    deinit {
+        removeMonitors()
     }
 }
 

@@ -208,6 +208,7 @@ final class UISmoke {
             expect(state.key, "Primary overlay did not acquire nonactivating keyboard focus")
         }
         expect(app.smokeDisplayedBackground == .customImage, "Imported wallpaper did not render")
+        for issue in app.smokeOverlayLayoutIssues { fail("Full overlay: \(issue)") }
         measure("full overlay")
         checkBackgrounds(index: 0, panels: app.smokeOverlayPanelIDs, wasKey: state.key)
     }
@@ -247,6 +248,7 @@ final class UISmoke {
 
     private func checkLongOverlay() {
         expect(app.smokeStatus.visibleOverlays == NSScreen.screens.count, "Enforced long overlay did not open")
+        for issue in app.smokeOverlayLayoutIssues { fail("Enforced long overlay: \(issue)") }
         measure("enforced long overlay")
         app.smokeReset()
         expect(app.smokeStatus.overlays == 0, "Emergency reset left overlay windows")
@@ -269,35 +271,32 @@ final class UISmoke {
     }
 
     private func makeWallpaper(at url: URL) throws {
-        // The indexed bitmap keeps fixture generation small while exercising color wallpaper decoding.
-        let width = 3840
-        let height = 2160
-        guard let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                     bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
-                                     bitmapInfo: CGImageAlphaInfo.none.rawValue),
-              let output = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
-        else { throw CocoaError(.fileWriteUnknown) }
-        for band in 0..<12 {
-            canvas.setFillColor(gray: CGFloat(band) / 12, alpha: 1)
-            canvas.fill(CGRect(x: 0, y: band * 180, width: width, height: 180))
+        // Use a 1-bit indexed sRGB PNG to keep 4K color fixture generation within the process peak budget.
+        try autoreleasepool {
+            let width = 3840
+            let height = 2160
+            let bytesPerRow = width / 8
+            var bytes = Data(count: bytesPerRow * height)
+            bytes.withUnsafeMutableBytes { buffer in
+                guard let pointer = buffer.baseAddress else { return }
+                for band in 0..<12 {
+                    memset(pointer.advanced(by: band * 180 * bytesPerRow), band % 2 == 0 ? 0x00 : 0xFF, 180 * bytesPerRow)
+                }
+            }
+            let palette: [UInt8] = [24, 48, 96, 212, 162, 84]
+            guard let provider = CGDataProvider(data: bytes as CFData),
+                  let rgb = CGColorSpace(name: CGColorSpace.sRGB),
+                  let indexed = palette.withUnsafeBufferPointer({ colors in
+                      colors.baseAddress.flatMap { CGColorSpace(indexedBaseSpace: rgb, last: 1, colorTable: $0) }
+                  }),
+                  let image = CGImage(width: width, height: height, bitsPerComponent: 1, bitsPerPixel: 1,
+                                      bytesPerRow: bytesPerRow, space: indexed, bitmapInfo: [],
+                                      provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+                  let output = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
+            else { throw CocoaError(.fileWriteUnknown) }
+            CGImageDestinationAddImage(output, image, nil)
+            guard CGImageDestinationFinalize(output) else { throw CocoaError(.fileWriteUnknown) }
         }
-        var palette: [UInt8] = []
-        for value in 0..<256 {
-            palette.append(UInt8(value / 2))
-            palette.append(UInt8(value))
-            palette.append(UInt8(255 - value))
-        }
-        guard let provider = canvas.makeImage()?.dataProvider,
-              let rgb = CGColorSpace(name: CGColorSpace.sRGB),
-              let indexed = palette.withUnsafeBufferPointer({ colors in
-                  colors.baseAddress.flatMap { CGColorSpace(indexedBaseSpace: rgb, last: 255, colorTable: $0) }
-              }),
-              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,
-                                  bytesPerRow: width, space: indexed, bitmapInfo: [],
-                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
-        else { throw CocoaError(.fileWriteUnknown) }
-        CGImageDestinationAddImage(output, image, nil)
-        guard CGImageDestinationFinalize(output) else { throw CocoaError(.fileWriteUnknown) }
     }
 
     private func later(_ seconds: Double, _ block: @escaping () -> Void) {

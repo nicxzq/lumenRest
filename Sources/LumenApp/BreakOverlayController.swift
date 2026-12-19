@@ -130,6 +130,20 @@ final class BreakOverlayController {
 
     func relocalize() { face?.relocalize() }
 
+    func smokeLayoutIssues() -> [String] {
+        guard let main = panels[0], let content = main.contentView else { return ["missing main overlay"] }
+        content.layoutSubtreeIfNeeded()
+        var issues: [String] = []
+        if let face = face {
+            let faceInContent = face.convert(face.bounds, to: content)
+            if !content.bounds.insetBy(dx: -0.5, dy: -0.5).contains(faceInContent) {
+                issues.append("BreakFace \(faceInContent) exceeds content \(content.bounds)")
+            }
+            issues.append(contentsOf: face.smokeLayoutIssues(in: content))
+        }
+        return issues
+    }
+
     func close(animated: Bool = true) {
         if let monitor = escapeMonitor { NSEvent.removeMonitor(monitor) }
         escapeMonitor = nil
@@ -180,6 +194,8 @@ private final class BreakFace: NSView {
     private let allowsPicking: Bool
     private var halo: BreathHalo?
     private var hold: HoldEscapeButton?
+    private var pill: NSView?
+    private var foot: NSView?
 
     init(kind: BreakKind, full: Bool, controls: BreakControls, elapsed: Double) {
         self.kind = kind
@@ -223,8 +239,10 @@ private final class BreakFace: NSView {
             guidance.alignment = .center
             let center = stack([halo, breath, guidance, time, clock], spacing: 10)
             let pill = glass(.hudWindow, radius: 18)
+            self.pill = pill
             pin(actions, inside: pill, horizontal: 12, vertical: 7)
             let foot = stack([feedback, pill], spacing: 6)
+            self.foot = foot
             for child in [center, foot] {
                 addSubview(child)
                 child.translatesAutoresizingMaskIntoConstraints = false
@@ -234,7 +252,7 @@ private final class BreakFace: NSView {
                 center.centerXAnchor.constraint(equalTo: centerXAnchor),
                 center.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 18),
                 foot.centerXAnchor.constraint(equalTo: centerXAnchor),
-                foot.bottomAnchor.constraint(equalTo: bottomAnchor, constant: 12)
+                foot.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12)
             ])
         } else {
             let title = label(size: 12, weight: .medium, color: .secondaryLabelColor)
@@ -297,6 +315,31 @@ private final class BreakFace: NSView {
     func stop() {
         halo?.stop()
         hold?.cancel()
+    }
+
+    func smokeLayoutIssues(in container: NSView) -> [String] {
+        var issues: [String] = []
+        guard full else { return issues }
+        if let foot = foot {
+            let footInFace = foot.convert(foot.bounds, to: self)
+            if !bounds.insetBy(dx: -0.5, dy: -0.5).contains(footInFace) {
+                issues.append("BreakFace foot \(footInFace) exceeds face \(bounds)")
+            }
+            let footInContainer = foot.convert(foot.bounds, to: container)
+            if !container.bounds.insetBy(dx: -0.5, dy: -0.5).contains(footInContainer) {
+                issues.append("BreakFace foot \(footInContainer) exceeds container \(container.bounds)")
+            }
+        }
+        if let pill = pill {
+            let pillInFace = pill.convert(pill.bounds, to: self)
+            if !bounds.insetBy(dx: -0.5, dy: -0.5).contains(pillInFace) {
+                issues.append("BreakFace pill \(pillInFace) exceeds face \(bounds)")
+            }
+            if pill.bounds.height < 30 {
+                issues.append("BreakFace pill height \(pill.bounds.height) too small")
+            }
+        }
+        return issues
     }
 
     private func button(_ title: @escaping () -> String, _ action: BreakAction) -> ActionButton {
