@@ -1,5 +1,44 @@
 import Foundation
 
+public enum ResolvedLanguage: String, Codable, CaseIterable, Equatable {
+    case zhHans
+    case en
+}
+
+public enum AppLanguage: String, Codable, CaseIterable, Equatable {
+    case system
+    case zhHans
+    case en
+
+    public func resolved(preferredLanguages: [String] = Locale.preferredLanguages) -> ResolvedLanguage {
+        switch self {
+        case .zhHans: return .zhHans
+        case .en: return .en
+        case .system:
+            guard let preferred = preferredLanguages.first else { return .zhHans }
+            return preferred.lowercased().hasPrefix("zh") ? .zhHans : .en
+        }
+    }
+}
+
+public enum BreakBackgroundStyle: String, Codable, CaseIterable, Equatable {
+    case dynamicSky
+    case auroraWave
+    case starlightfield
+    case minimalFlipClock
+    case customImage
+}
+
+public enum WallpaperSizing {
+    public static let maxPixelCap = 2560
+
+    public static func targetMaxPixelSize(imageWidth: Int, imageHeight: Int, screenMaxPixelDimension: Int) -> Int {
+        let longest = max(1, max(imageWidth, imageHeight))
+        let screenTarget = max(640, min(maxPixelCap, screenMaxPixelDimension))
+        return min(longest, screenTarget)
+    }
+}
+
 public enum StatusBarDisplayMode: String, Codable, CaseIterable {
     case ringAndCountdown
     case ringOnly
@@ -105,6 +144,10 @@ public struct LumenSettings: Codable, Equatable {
     public var yieldToNightShift: Bool
     public var preBreakDurationSeconds: Double
     public var launchAtLogin: Bool
+    public var language: AppLanguage
+    public var hasCompletedOnboarding: Bool
+    public var breakBackgroundStyle: BreakBackgroundStyle
+    public var customBreakImageFilename: String?
     public var wakeUpAnchorSchedule: WakeUpAnchorSchedule {
         didSet {
             if case .wakeUpAnchor = eyeShieldConfig.mode {
@@ -134,7 +177,11 @@ public struct LumenSettings: Codable, Equatable {
         preBreakDurationSeconds: Double = 10.0,
         launchAtLogin: Bool = false,
         wakeUpAnchorSchedule: WakeUpAnchorSchedule = WakeUpAnchorSchedule(),
-        timedSchedule: TimedSchedule = TimedSchedule()
+        timedSchedule: TimedSchedule = TimedSchedule(),
+        language: AppLanguage = .system,
+        hasCompletedOnboarding: Bool = false,
+        breakBackgroundStyle: BreakBackgroundStyle = .dynamicSky,
+        customBreakImageFilename: String? = nil
     ) {
         self.eyeShieldConfig = eyeShieldConfig
         self.preset = preset
@@ -150,6 +197,10 @@ public struct LumenSettings: Codable, Equatable {
         self.launchAtLogin = launchAtLogin
         self.wakeUpAnchorSchedule = wakeUpAnchorSchedule
         self.timedSchedule = timedSchedule
+        self.language = language
+        self.hasCompletedOnboarding = hasCompletedOnboarding
+        self.breakBackgroundStyle = breakBackgroundStyle
+        self.customBreakImageFilename = customBreakImageFilename
     }
 
     public init(from decoder: Decoder) throws {
@@ -167,6 +218,17 @@ public struct LumenSettings: Codable, Equatable {
         yieldToNightShift = try values.decodeIfPresent(Bool.self, forKey: .yieldToNightShift) ?? defaults.yieldToNightShift
         preBreakDurationSeconds = try values.decodeIfPresent(Double.self, forKey: .preBreakDurationSeconds) ?? defaults.preBreakDurationSeconds
         launchAtLogin = try values.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
+        language = try values.decodeIfPresent(AppLanguage.self, forKey: .language) ?? defaults.language
+        breakBackgroundStyle = try values.decodeIfPresent(BreakBackgroundStyle.self, forKey: .breakBackgroundStyle)
+            ?? defaults.breakBackgroundStyle
+        customBreakImageFilename = try values.decodeIfPresent(String.self, forKey: .customBreakImageFilename)
+        if values.contains(.hasCompletedOnboarding) {
+            hasCompletedOnboarding = try values.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)
+                ?? defaults.hasCompletedOnboarding
+        } else {
+            hasCompletedOnboarding = values.contains(.eyeShieldConfig) || values.contains(.preset)
+                || values.contains(.statusBarMode)
+        }
 
         var anchorDefault = defaults.wakeUpAnchorSchedule
         var timedDefault = defaults.timedSchedule

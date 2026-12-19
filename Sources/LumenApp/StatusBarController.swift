@@ -30,17 +30,7 @@ struct StatusReading {
         }
     }
 
-    var title: String {
-        switch kind {
-        case .waiting: return "等待今日活动"
-        case .focus: return "专注中"
-        case .away: return "离开已冻结"
-        case .preBreak: return "预告中"
-        case .resting: return "休息中"
-        case .meeting: return "会议中已挂起"
-        case .paused: return "已暂停"
-        }
-    }
+    var title: String { L10n.statusTitle(kind) }
 
     var timeText: String { seconds.map(countdown) ?? "–:––" }
 }
@@ -71,7 +61,7 @@ final class StatusBarController: NSObject {
         }
         let title = mode == .ringAndCountdown ? " " + reading.timeText : ""
         if button?.title != title { button?.title = title }
-        let description = "LumenRest · " + reading.title + " · " + reading.timeText
+        let description = L10n.statusToolTip(reading)
         if button?.toolTip != description {
             button?.toolTip = description
             button?.setAccessibilityLabel(description)

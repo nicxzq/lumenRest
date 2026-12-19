@@ -59,18 +59,18 @@ swiftc "${OPT_FLAGS[@]}" \
 swiftc "${OPT_FLAGS[@]}" \
   -I "$MOD_DIR" -L "$OUT_DIR" \
   -lLumenSensors -lLumenDisplay -lLumenCore \
-  "${DISPLAY_FRAMEWORKS[@]}" "${SENSOR_FRAMEWORKS[@]}" -framework QuartzCore \
+  "${DISPLAY_FRAMEWORKS[@]}" "${SENSOR_FRAMEWORKS[@]}" -framework QuartzCore -framework ImageIO \
   -target "$TARGET" \
   -o "${OUT_DIR}/LumenApp" \
   Sources/LumenApp/*.swift
 
-# 5. CoreChecks (pure checks only, including display math)
+# 5. CoreChecks (including display math and the app's file lock)
 swiftc "${OPT_FLAGS[@]}" \
   -I "$MOD_DIR" -L "$OUT_DIR" \
   -lLumenDisplay -lLumenCore "${DISPLAY_FRAMEWORKS[@]}" \
   -target "$TARGET" \
   -o "${OUT_DIR}/CoreChecks" \
-  Sources/CoreChecks/main.swift
+  Sources/CoreChecks/main.swift Sources/LumenApp/SingleInstanceGuard.swift
 
 # 6. LumenSpike
 swiftc "${OPT_FLAGS[@]}" \

@@ -5,60 +5,69 @@ final class PreBreakCapsuleController {
     var onAction: (BreakAction) -> Void = { _ in }
     private var panel: RestPanel?
     private var mode: EnforcementMode?
-    private let title = label(size: 15, weight: .semibold, digits: true)
-    private let note = label(size: 12, color: .secondaryLabelColor)
+    private var kind: BreakKind = .short
+    private var seconds = 0
+    private var urgent = false
+    private var feedback: (() -> String)?
+    private let title = label(size: 14, weight: .semibold, digits: true)
+    private let note = label(size: 11, color: .secondaryLabelColor)
+    private var buttons: [(CapsuleActionButton, () -> String)] = []
     var isShowing: Bool { panel?.isVisible == true }
 
     func update(kind: BreakKind, remaining: Double, presentation: BreakPresentation, mode: EnforcementMode) {
         if panel != nil && self.mode != mode { close() }
-        guard let screen = primaryScreen else { close(); return }
-        title.stringValue = "\(Int(ceil(remaining)))s 后进入" + (kind == .long ? "长休" : "远眺休息")
+        guard primaryScreen != nil else { close(); return }
+        self.kind = kind
+        seconds = Int(ceil(remaining))
+        urgent = presentation == .urgentFullOverlay
         if panel == nil {
-            let background = glass(.hudWindow, radius: 18)
-            let actions = stack([button("立即休息", .start)], axis: .horizontal, spacing: 5)
+            let background = glass(.hudWindow, radius: 26)
+            addButton({ L10n.startBreak }, .start, emphasized: true)
             if mode == .skippable {
-                actions.addArrangedSubview(button("+1m", .snooze(60)))
-                actions.addArrangedSubview(button("+5m", .snooze(300)))
-                actions.addArrangedSubview(button("跳过", .skip))
+                addButton({ "+1m" }, .snooze(60))
+                addButton({ "+5m" }, .snooze(300))
+                addButton({ L10n.skip }, .skip)
             }
-            pin(stack([title, note, actions], spacing: 6), inside: background, horizontal: 14, vertical: 9)
+            let message = stack([title, note], spacing: 3)
+            message.alignment = .leading
+            let row = stack([IconBadgeView("eye.fill", color: .systemIndigo, size: 26), message]
+                            + buttons.map(\.0), axis: .horizontal, spacing: 7)
+            pin(row, inside: background, horizontal: 13, vertical: 10)
             let window = RestPanel(frame: .zero)
             window.contentView = background
             self.mode = mode
             panel = window
         }
-        if presentation == .urgentFullOverlay {
-            note.stringValue = "已达延后上限，即将开始休息"
-        }
-        note.isHidden = note.stringValue.isEmpty
-        position(on: screen)
+        relocalize()
         panel?.orderFrontRegardless()
     }
 
-    func report(_ message: String) {
-        note.stringValue = message
-        note.isHidden = false
-        if let screen = primaryScreen { position(on: screen) }
-    }
-
-    private func position(on screen: NSScreen) {
-        guard let panel = panel, let view = panel.contentView else { return }
+    func relocalize() {
+        guard let panel = panel, let view = panel.contentView, let screen = primaryScreen else { return }
+        title.stringValue = L10n.preBreakTitle(kind: kind, seconds: seconds)
+        note.stringValue = feedback?() ?? (urgent ? L10n.preBreakDeferralLimit : "")
+        note.isHidden = note.stringValue.isEmpty
+        for (button, title) in buttons { button.title = title() }
         let size = view.fittingSize
         let visible = screen.visibleFrame
-        let width = max(260, size.width)
-        panel.setFrame(NSRect(x: visible.midX - width / 2, y: visible.minY + 48,
-                              width: width, height: size.height), display: true)
+        panel.setFrame(NSRect(x: visible.midX - size.width / 2, y: visible.minY + 48,
+                              width: size.width, height: size.height), display: true)
+    }
+
+    func report(_ message: @escaping () -> String) {
+        feedback = message
+        relocalize()
     }
 
     func close() {
         panel?.dispose()
         panel = nil
-        note.stringValue = ""
+        buttons.removeAll()
+        feedback = nil
     }
 
-    private func button(_ title: String, _ action: BreakAction) -> ActionButton {
-        let button = ActionButton(title) { [weak self] in self?.onAction(action) }
-        button.controlSize = .small
-        return button
+    private func addButton(_ title: @escaping () -> String, _ action: BreakAction, emphasized: Bool = false) {
+        let button = CapsuleActionButton(title(), emphasized: emphasized) { [weak self] in self?.onAction(action) }
+        buttons.append((button, title))
     }
 }

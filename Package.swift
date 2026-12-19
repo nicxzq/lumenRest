@@ -40,12 +40,21 @@ let package = Package(
         ),
         .executableTarget(
             name: "LumenApp",
-            dependencies: ["LumenCore", "LumenDisplay", "LumenSensors"],
-            linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("QuartzCore")]
+            dependencies: ["LumenCore", "LumenDisplay", "LumenSensors", "LumenInstanceLock"],
+            exclude: ["SingleInstanceGuard.swift"],
+            linkerSettings: [
+                .linkedFramework("AppKit"), .linkedFramework("QuartzCore"), .linkedFramework("ImageIO")
+            ]
+        ),
+        .target(
+            name: "LumenInstanceLock",
+            path: "Sources/LumenApp",
+            sources: ["SingleInstanceGuard.swift"],
+            linkerSettings: [.linkedFramework("AppKit")]
         ),
         .executableTarget(
             name: "CoreChecks",
-            dependencies: ["LumenCore", "LumenDisplay"]
+            dependencies: ["LumenCore", "LumenDisplay", "LumenInstanceLock"]
         ),
         .executableTarget(
             name: "LumenSpike",

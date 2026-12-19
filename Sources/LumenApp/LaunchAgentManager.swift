@@ -11,11 +11,11 @@ final class LaunchAgentManager {
         var errorDescription: String? {
             switch self {
             case .notInstalled:
-                return "请先将 LumenRest.app 拖入 /Applications，再开启登录时启动。"
+                return L10n.launchAgentNeedsInstall
             case .registrationFailed(let bootstrap, let load):
-                return "开启登录时启动失败（bootstrap \(bootstrap)，load \(load)）。"
+                return L10n.launchAgentEnableFailed(bootstrap: bootstrap, load: load)
             case .removalFailed(let bootout, let unload):
-                return "关闭登录时启动失败（bootout \(bootout)，unload \(unload)）。"
+                return L10n.launchAgentDisableFailed(bootout: bootout, unload: unload)
             }
         }
     }

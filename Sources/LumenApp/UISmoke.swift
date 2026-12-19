@@ -1,26 +1,51 @@
 import AppKit
 import Darwin
+import ImageIO
+import IOKit
+import UniformTypeIdentifiers
 import LumenCore
 
 final class UISmoke {
     private unowned let app: AppCoordinator
     private var samples: [Double] = []
     private var failures: [String] = []
+    private var fixture: URL?
+    private var footprintPeak = 0.0
+
+    private var screenLocked: Bool {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard root != 0 else { return false }
+        defer { IOObjectRelease(root) }
+        let users = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? [[String: Any]]
+        return users?.contains {
+            ($0["kCGSSessionOnConsoleKey"] as? Bool) == true && ($0["CGSSessionScreenIsLocked"] as? Bool) == true
+        } ?? false
+    }
 
     init(app: AppCoordinator) { self.app = app }
 
     func start() {
         let screens = NSScreen.screens.count
-        print("[ui-smoke] dry display, screens=\(screens)")
+        print("[ui-smoke] dry display, screens=\(screens), screenLocked=\(screenLocked)")
         guard screens > 0 else { fail("No WindowServer screens"); finish(); return }
         later(0.5) { self.openConsole() }
     }
 
     private func openConsole() {
         measure("resident")
+        app.smokeSetOnboarding(completed: false)
         app.smokePopover()
         later(0.35) {
             self.expect(self.app.smokeStatus.popover, "Popover did not open")
+            self.expect(self.app.smokeOnboarding.visible && self.app.smokeOnboarding.step == 0,
+                        "Onboarding did not appear on its first step")
+            self.app.smokeAdvanceOnboarding()
+            self.expect(self.app.smokeOnboarding.step == 1, "Onboarding did not advance")
+            self.app.smokeSkipOnboarding()
+            self.expect(self.app.smokeOnboarding.completed && !self.app.smokeOnboarding.visible,
+                        "Skipping onboarding did not persist completion and hide the banner")
+            print("[ui-smoke] onboarding checked")
             self.measure("popover")
             self.app.smokeOpenPreferences()
             self.later(0.35) { self.checkPreferences() }
@@ -33,7 +58,10 @@ final class UISmoke {
         guard let preferences = app.smokePreferences else { finish(); return }
         weak var releasedController = preferences
         weak var releasedWindow = preferences.window
-        expect(preferences.window?.isKeyWindow == true, "Preferences did not acquire keyboard focus")
+        let wasKey = preferences.window?.isKeyWindow == true
+        if !screenLocked {
+            expect(wasKey, "Preferences did not acquire keyboard focus")
+        }
         app.smokeAdvance(1)
         let remaining = app.smokeFocusSeconds
         let counts = app.sensorWhitelistCounts
@@ -51,10 +79,27 @@ final class UISmoke {
         expect(app.engineSettings.idle.shortIdleThresholdSeconds == 240 &&
                app.engineSettings.preBreak == 7, "Preferences did not hot-update engine timing")
         expect(app.smokeFocusSeconds == remaining && remaining < 6, "Editing Preferences reset the focus timer")
+        let originalLanguage = app.smokeLanguage
+        preferences.smokeSelectLanguage(.en)
+        expect(preferences.window?.title == "LumenRest Settings", "Preferences title did not switch to English")
+        let tooltip = app.smokeStatusToolTip
+        expect(tooltip == app.smokeExpectedStatusToolTip && tooltip?.contains("Focusing") == true,
+               "Status bar tooltip did not switch to English")
+        if wasKey || !screenLocked {
+            expect(preferences.window?.isKeyWindow == true, "Language change lost Preferences keyboard focus")
+        }
+        expect(preferences.window === releasedWindow && preferences.selectedTabIndex == 3,
+               "Language change rebuilt Preferences or changed the selected page")
+        preferences.smokeSelectLanguage(.zhHans)
+        expect(preferences.window?.title == "LumenRest 偏好设置", "Preferences title did not switch to Chinese")
+        print("[ui-smoke] live English/Chinese checked")
         preferences.submitLaunchAtLogin(true)
         expect(preferences.launchAtLogin, "Dry-run login startup did not enable")
         preferences.submitResetDefaults()
         expect(preferences.launchAtLogin, "Resetting defaults cleared launchAtLogin")
+        expect(app.smokeLanguage == .zhHans && app.smokeOnboarding.completed,
+               "Resetting defaults cleared the chosen language or onboarding completion")
+        preferences.smokeSelectLanguage(originalLanguage)
         expect(app.sensorWhitelistCounts == counts, "Resetting defaults did not clear custom whitelists")
         expect(app.engineSettings.idle.shortIdleThresholdSeconds == 180 &&
                app.engineSettings.preBreak == 10, "Resetting defaults did not restore engine timing")
@@ -87,6 +132,15 @@ final class UISmoke {
     private func checkPreview() {
         expect(app.smokeStatus.capsule, "Pre-break capsule did not open")
         measure("pre-break")
+        do {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("lumenrest-4k-\(UUID().uuidString).png")
+            fixture = url
+            try makeWallpaper(at: url)
+            try app.smokeImportWallpaper(url: url)
+            measure("4K wallpaper imported")
+        } catch {
+            fail("4K wallpaper fixture/import failed: \(error)")
+        }
         app.smokeAdvance(10)
         later(0.6) { self.checkFullOverlay() }
     }
@@ -95,13 +149,40 @@ final class UISmoke {
         let state = app.smokeStatus
         expect(!state.capsule, "Pre-break capsule remained during rest")
         expect(state.visibleOverlays == NSScreen.screens.count, "Full overlay missing on one or more screens")
-        expect(state.key, "Primary overlay did not acquire nonactivating keyboard focus")
+        if !screenLocked {
+            expect(state.key, "Primary overlay did not acquire nonactivating keyboard focus")
+        }
+        expect(app.smokeDisplayedBackground == .customImage, "Imported wallpaper did not render")
         measure("full overlay")
+        checkBackgrounds(index: 0, panels: app.smokeOverlayPanelIDs, wasKey: state.key)
+    }
+
+    private func checkBackgrounds(index: Int, panels: Set<ObjectIdentifier>, wasKey: Bool) {
+        let styles = BreakBackgroundStyle.allCases
+        guard styles.indices.contains(index) else { finishFullOverlay(); return }
+        let style = styles[index]
+        app.smokeSetBackground(style)
+        later(0.3) {
+            let state = self.app.smokeStatus
+            let screens = NSScreen.screens.count
+            self.expect(state.visibleOverlays == screens && state.overlays == screens,
+                        "Window count changed for \(style.rawValue)")
+            self.expect(self.app.smokeOverlayPanelIDs == panels, "Overlay panels were recreated for \(style.rawValue)")
+            self.expect(self.app.smokeDisplayedBackground == style, "Backdrop did not render: \(style.rawValue)")
+            if wasKey { self.expect(state.key, "Background switch lost Esc focus for \(style.rawValue)") }
+            self.measure(style == .customImage ? "full overlay custom wallpaper" : "full overlay \(style.rawValue)")
+            self.checkBackgrounds(index: index + 1, panels: panels, wasKey: wasKey)
+        }
+    }
+
+    private func finishFullOverlay() {
         app.smokeFinish()
         later(0.6) {
             self.expect(self.app.smokeStatus.completed == 1, "Early finish did not record a completed rest")
             self.expect(self.app.smokeStatus.overlays == 0, "Full overlay windows remained after fade")
             self.measure("full overlay released")
+            self.expect((self.samples.last ?? .infinity) < 30, "Footprint after wallpaper release exceeded 30 MB")
+            self.app.smokeSetBackground(.dynamicSky)
             self.app.smokeSetEnforced()
             self.app.smokeAdvance(6)
             self.app.smokeAdvance(10)
@@ -132,6 +213,38 @@ final class UISmoke {
         }
     }
 
+    private func makeWallpaper(at url: URL) throws {
+        // The indexed bitmap keeps fixture generation small while exercising color wallpaper decoding.
+        let width = 3840
+        let height = 2160
+        guard let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                     bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                     bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let output = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
+        else { throw CocoaError(.fileWriteUnknown) }
+        for band in 0..<12 {
+            canvas.setFillColor(gray: CGFloat(band) / 12, alpha: 1)
+            canvas.fill(CGRect(x: 0, y: band * 180, width: width, height: 180))
+        }
+        var palette: [UInt8] = []
+        for value in 0..<256 {
+            palette.append(UInt8(value / 2))
+            palette.append(UInt8(value))
+            palette.append(UInt8(255 - value))
+        }
+        guard let provider = canvas.makeImage()?.dataProvider,
+              let rgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let indexed = palette.withUnsafeBufferPointer({ colors in
+                  colors.baseAddress.flatMap { CGColorSpace(indexedBaseSpace: rgb, last: 255, colorTable: $0) }
+              }),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,
+                                  bytesPerRow: width, space: indexed, bitmapInfo: [],
+                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { throw CocoaError(.fileWriteUnknown) }
+        CGImageDestinationAddImage(output, image, nil)
+        guard CGImageDestinationFinalize(output) else { throw CocoaError(.fileWriteUnknown) }
+    }
+
     private func later(_ seconds: Double, _ block: @escaping () -> Void) {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: block)
     }
@@ -147,7 +260,9 @@ final class UISmoke {
         guard result == KERN_SUCCESS else { fail("task_info failed with \(result) at \(stage)"); return }
         let memory = Double(info.phys_footprint) / 1_048_576
         samples.append(memory)
-        print(String(format: "[ui-smoke] %@ phys_footprint: %.2f MB", stage, memory))
+        footprintPeak = max(footprintPeak, Double(info.ledger_phys_footprint_peak) / 1_048_576)
+        print(String(format: "[ui-smoke] %@ phys_footprint: %.2f MB (hw: %.2f MB)",
+                     stage, memory, footprintPeak))
     }
 
     private func expect(_ condition: Bool, _ message: String) {
@@ -160,13 +275,16 @@ final class UISmoke {
     }
 
     private func finish() {
+        if let fixture = fixture { try? FileManager.default.removeItem(at: fixture) }
+        app.cleanupSmokeWallpaper()
         if let resident = samples.first, let peak = samples.max() {
             expect(resident < 30, "Resident footprint exceeded 30 MB budget")
             expect(peak < 45, "Peak footprint exceeded 45 MB budget")
+            expect(footprintPeak < 45, "Process high-water footprint exceeded 45 MB budget")
             if let released = samples.last {
                 expect(released < 30, "Footprint after window release exceeded 30 MB budget")
             }
-            print(String(format: "[ui-smoke] sampled peak: %.2f MB", peak))
+            print(String(format: "[ui-smoke] sampled peak: %.2f MB, process high-water: %.2f MB", peak, max(peak, footprintPeak)))
         }
         print(failures.isEmpty ? "[ui-smoke] PASS" : "[ui-smoke] FAILED (\(failures.count))")
         fflush(stdout)

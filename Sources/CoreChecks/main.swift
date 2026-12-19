@@ -1,6 +1,10 @@
+import Darwin
 import Foundation
 import LumenCore
 import LumenDisplay
+#if canImport(LumenInstanceLock)
+import LumenInstanceLock
+#endif
 
 var totalChecks = 0
 var failedChecks = 0
@@ -756,6 +760,74 @@ func testLaunchAgentSpec() {
     }
 }
 
+// MARK: - Phase 4 Checks
+
+func testPhase4SettingsAndLanguage() {
+    let decoder = JSONDecoder()
+    do {
+        let empty = try decoder.decode(LumenSettings.self, from: Data("{}".utf8))
+        check(empty == LumenSettings(), "Empty JSON still decodes to fresh defaults")
+
+        let settings = LumenSettings(language: .en, hasCompletedOnboarding: true,
+                                     breakBackgroundStyle: .customImage, customBreakImageFilename: "custom-abcd1234.jpg")
+        let encoded = try JSONEncoder().encode(settings)
+        let restored = try decoder.decode(LumenSettings.self, from: encoded)
+        check(restored == settings, "Phase 4 settings round-trip all four fields")
+
+        let legacy = try decoder.decode(LumenSettings.self, from: Data(#"{"statusBarMode":"ringOnly"}"#.utf8))
+        check(legacy.hasCompletedOnboarding && legacy.statusBarMode == .ringOnly,
+              "Existing settings skip onboarding and retain legacy values")
+        let explicit = try decoder.decode(LumenSettings.self,
+                                          from: Data(#"{"statusBarMode":"ringOnly","hasCompletedOnboarding":false}"#.utf8))
+        check(!explicit.hasCompletedOnboarding, "An explicit false onboarding value survives migration")
+    } catch {
+        check(false, "Phase 4 settings checks threw: \(error)")
+    }
+
+    for (locale, expected): (String, ResolvedLanguage) in [
+        ("zh-Hans-CN", .zhHans), ("zh-Hant-TW", .zhHans), ("ZH-cn", .zhHans), ("en-US", .en), ("fr-FR", .en)
+    ] {
+        check(AppLanguage.system.resolved(preferredLanguages: [locale]) == expected, "System language resolves \(locale)")
+    }
+    check(AppLanguage.system.resolved(preferredLanguages: []) == .zhHans, "Empty system languages default to Simplified Chinese")
+    check(AppLanguage.system.resolved(preferredLanguages: ["fr-FR", "zh-Hans-CN"]) == .en, "First system language takes precedence")
+    check(AppLanguage.en.resolved(preferredLanguages: ["zh-Hans-CN"]) == .en, "Explicit English overrides the system")
+    check(AppLanguage.zhHans.resolved(preferredLanguages: ["en-US"]) == .zhHans, "Explicit Chinese overrides the system")
+}
+
+func testWallpaperSizing() {
+    check(WallpaperSizing.targetMaxPixelSize(imageWidth: 7680, imageHeight: 4320, screenMaxPixelDimension: 3840)
+          == 2560, "Large wallpaper is capped at 2560 pixels")
+    check(WallpaperSizing.targetMaxPixelSize(imageWidth: 1280, imageHeight: 800, screenMaxPixelDimension: 2560)
+          == 1280, "Small wallpaper is not enlarged")
+    check(WallpaperSizing.targetMaxPixelSize(imageWidth: 800, imageHeight: 1280, screenMaxPixelDimension: 400)
+          == 640, "Wallpaper sizing uses the longest side and a 640-pixel screen floor")
+}
+
+func testSingleInstanceLock() {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    do {
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+    } catch {
+        check(false, "Could not create the temporary lock directory: \(error)")
+        return
+    }
+    defer { try? files.removeItem(at: directory) }
+    let lockURL = directory.appendingPathComponent("instance.lock")
+    let first = SingleInstanceGuard.tryAcquireLock(at: lockURL)
+    check(first != nil, "First instance acquires the lock")
+    guard let first = first else { return }
+    let competing = SingleInstanceGuard.tryAcquireLock(at: lockURL)
+    check(competing == nil, "Competing instance cannot acquire the held lock")
+    if let competing = competing { Darwin.close(competing) }
+    Darwin.close(first)
+
+    let next = SingleInstanceGuard.tryAcquireLock(at: lockURL)
+    check(next != nil, "Another instance acquires the lock after release")
+    if let next = next { Darwin.close(next) }
+}
+
 // MARK: - Run All Checks
 
 testEyeShieldModel()
@@ -767,6 +839,9 @@ testPreBreakPresentationAndEnd()
 testSettingsAndDisplayMath()
 testPhase3Settings()
 testLaunchAgentSpec()
+testPhase4SettingsAndLanguage()
+testWallpaperSizing()
+testSingleInstanceLock()
 
 if failedChecks == 0 {
     print("CoreChecks PASSED: \(totalChecks)/\(totalChecks) assertions passed.")

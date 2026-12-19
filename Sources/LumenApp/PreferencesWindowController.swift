@@ -10,6 +10,15 @@ private final class PreferencesDocumentView: NSView {
 final class PreferencesWindowController: NSWindowController, NSWindowDelegate, NSTabViewDelegate {
     var onChange: (LumenSettings, [UUID: DisplayCalibrationOffset]?) -> Void = { _, _ in }
     var onClose: () -> Void = {}
+    var onPickWallpaper: () -> Void = {}
+    var onRemoveWallpaper: () -> Void = {}
+    var onRevisitOnboarding: () -> Void = {}
+    private let wallpaperStore: WallpaperStore
+    private var sidebarLabels: [CapsuleActionButton] = []
+    private var localizers: [(PreferencesWindowController) -> Void] = []
+    private var startupError: Error?
+    private var wallpaperError: Error?
+    private let wallpaperNotice = NSTextField(wrappingLabelWithString: "")
 
     private let tabs = NSTabView()
     private let dryDisplay: Bool
@@ -35,27 +44,48 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         let name: String
     }
 
-    init(dryDisplay: Bool, configDirectory: URL?) {
+    init(dryDisplay: Bool, configDirectory: URL?, wallpaperStore: WallpaperStore) {
+        self.wallpaperStore = wallpaperStore
         self.dryDisplay = dryDisplay
         self.configDirectory = configDirectory
-        let visible = primaryScreen?.visibleFrame.size ?? NSSize(width: 540, height: 550)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: min(540, visible.width),
-                                                  height: min(500, visible.height - 42)),
+        let visible = primaryScreen?.visibleFrame.size ?? NSSize(width: 680, height: 562)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: min(680, visible.width),
+                                                  height: min(520, max(1, visible.height - 42))),
                               styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         super.init(window: window)
         window.isReleasedWhenClosed = false
-        window.title = "LumenRest 偏好设置"
         window.delegate = self
         let content = NSView()
         window.contentView = content
-        pin(tabs, inside: content, horizontal: 10, vertical: 10)
-        for title in ["节律与空闲", "护眼与曲线", "例外白名单", "通用与热键"] {
-            let item = NSTabViewItem(identifier: tabs.numberOfTabViewItems)
-            item.label = title
-            tabs.addTabViewItem(item)
+        tabs.tabViewType = .noTabsNoBorder
+        let sidebar = glass(.sidebar)
+        sidebar.blendingMode = .withinWindow
+        sidebar.widthAnchor.constraint(equalToConstant: 178).isActive = true
+        let navigation = column([])
+        let icons = ["timer", "sun.max.fill", "app.badge.checkmark", "gearshape.fill"]
+        let colors: [NSColor] = [.systemIndigo, .systemOrange, .systemPurple, .systemGray]
+        for index in icons.indices {
+            tabs.addTabViewItem(NSTabViewItem(identifier: index))
+            let button = CapsuleActionButton { [weak self] in self?.selectTab(at: index) }
+            button.alignment = .left
+            sidebarLabels.append(button)
+            navigation.addArrangedSubview(stack([IconBadgeView(icons[index], color: colors[index]), button],
+                                                axis: .horizontal, spacing: 6))
         }
+        navigation.translatesAutoresizingMaskIntoConstraints = false
+        sidebar.addSubview(navigation)
+        NSLayoutConstraint.activate([
+            navigation.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: 15),
+            navigation.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 9),
+            navigation.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -9)
+        ])
+        let split = stack([sidebar, DividerView(vertical: true), tabs], axis: .horizontal, spacing: 0)
+        split.alignment = .height
+        pin(split, inside: content, horizontal: 0, vertical: 0)
         tabs.delegate = self
         loadTab(at: 0)
+        relocalize()
+        updateSidebarSelection()
         window.center()
     }
 
@@ -81,6 +111,30 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         return true
     }
 
+    func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+        updateSidebarSelection()
+    }
+
+    private func updateSidebarSelection() {
+        for (index, button) in sidebarLabels.enumerated() {
+            button.setEmphasized(index == selectedTabIndex)
+            button.setAccessibilityValue(index == selectedTabIndex ? 1 : 0)
+        }
+    }
+
+    func relocalize() {
+        window?.title = L10n.preferencesTitle
+        for (index, title) in L10n.preferencesSections.enumerated() {
+            sidebarLabels[index].title = title
+            tabs.tabViewItem(at: index).label = title
+        }
+        localizers.forEach { $0(self) }
+        fullscreenList?.relocalize()
+        colorList?.relocalize()
+        updateNotices()
+        refresh()
+    }
+
     private var loadedTabs: Set<Int> = []
 
     private func loadTab(at index: Int) {
@@ -101,7 +155,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         document.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = document
         document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
-        pin(column(views), inside: document, horizontal: 18, vertical: 14)
+        pin(groupedForm(views), inside: document, horizontal: 18, vertical: 14)
         tabs.tabViewItem(at: index).view = scroll
         refresh()
     }
@@ -113,9 +167,21 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         refresh()
     }
 
-    func reportStartup(_ message: String?) {
-        startupNotice.stringValue = message ?? ""
-        startupNotice.isHidden = message == nil
+    func reportStartup(_ error: Error?) {
+        startupError = error
+        updateNotices()
+    }
+
+    func reportWallpaper(_ error: Error?) {
+        wallpaperError = error
+        updateNotices()
+    }
+
+    private func updateNotices() {
+        startupNotice.stringValue = startupError?.localizedDescription ?? ""
+        startupNotice.isHidden = startupError == nil
+        wallpaperNotice.stringValue = wallpaperError.map { L10n.wallpaperImportFailed($0.localizedDescription) } ?? ""
+        wallpaperNotice.isHidden = wallpaperError == nil
     }
 
     private func refresh() {
@@ -137,22 +203,58 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         return column
     }
 
-    private func row(_ title: String, _ control: NSControl, width: CGFloat = 92) -> NSView {
-        control.setAccessibilityLabel(title)
+    private final class GroupHeading: NSTextField {}
+
+    private func groupedForm(_ views: [NSView]) -> NSView {
+        let form = column([])
+        var rows: [NSView] = []
+        func flush() {
+            guard !rows.isEmpty else { return }
+            let card = HIGCardView()
+            let dividerRows = rows.enumerated().flatMap { index, row -> [NSView] in
+                index == 0 ? [row] : [DividerView(), row]
+            }
+            pin(column(dividerRows), inside: card, horizontal: 11, vertical: 9)
+            form.addArrangedSubview(card)
+            rows.removeAll()
+        }
+        for view in views {
+            if view is GroupHeading {
+                flush()
+                form.addArrangedSubview(view)
+            } else {
+                rows.append(view)
+            }
+        }
+        flush()
+        return form
+    }
+
+    private func row(_ title: @autoclosure @escaping () -> String, _ control: NSControl, width: CGFloat = 92) -> NSView {
         control.widthAnchor.constraint(greaterThanOrEqualToConstant: width).isActive = true
-        let caption = label(title, size: 13)
+        let caption = NSTextField(wrappingLabelWithString: title())
+        caption.font = .systemFont(ofSize: 13)
+        localizers.append { _ in
+            caption.stringValue = title()
+            control.setAccessibilityLabel(title())
+        }
+        control.setAccessibilityLabel(title())
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         control.setContentHuggingPriority(.required, for: .horizontal)
         return stack([caption, spacer, control], axis: .horizontal)
     }
 
-    private func heading(_ title: String) -> NSTextField {
-        label(title, size: 13, weight: .semibold)
+    private func heading(_ title: @autoclosure @escaping () -> String) -> NSTextField {
+        let heading = GroupHeading(labelWithString: title())
+        heading.font = .systemFont(ofSize: 13, weight: .semibold)
+        localizers.append { _ in heading.stringValue = title() }
+        return heading
     }
 
-    private func detail(_ title: String) -> NSTextField {
-        let note = NSTextField(wrappingLabelWithString: title)
+    private func detail(_ title: @autoclosure @escaping () -> String) -> NSTextField {
+        let note = NSTextField(wrappingLabelWithString: title())
+        localizers.append { _ in note.stringValue = title() }
         note.font = .systemFont(ofSize: 11)
         note.textColor = .secondaryLabelColor
         return note
@@ -168,25 +270,27 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         actions[ObjectIdentifier(control)]?(self, control)
     }
 
-    private func toggle(_ title: String, _ key: WritableKeyPath<LumenSettings, Bool>) -> NSView {
+    private func toggle(_ title: @autoclosure @escaping () -> String, _ key: WritableKeyPath<LumenSettings, Bool>) -> NSView {
         let control = NSSwitch()
         if key == \.launchAtLogin { startupSwitch = control }
         bind(control) { owner, _ in owner.edit { $0[keyPath: key] = control.state == .on } }
         refreshers.append { owner in control.state = owner.settings[keyPath: key] ? .on : .off }
-        return row(title, control, width: 0)
+        return row(title(), control, width: 0)
     }
 
-    private func choice(_ title: String, _ items: [String],
+    private func choice(_ title: @autoclosure @escaping () -> String, _ items: @autoclosure @escaping () -> [String],
                         get: @escaping (PreferencesWindowController) -> Int,
                         set: @escaping (PreferencesWindowController, Int) -> Void) -> NSView {
         let menu = NSPopUpButton()
-        menu.addItems(withTitles: items)
+        menu.addItems(withTitles: items())
+        menu.controlSize = .small
+        localizers.append { _ in replaceTitles(menu, with: items()) }
         bind(menu) { owner, _ in set(owner, menu.indexOfSelectedItem) }
         refreshers.append { owner in menu.selectItem(at: get(owner)) }
-        return row(title, menu)
+        return row(title(), menu)
     }
 
-    private func field(_ title: String,
+    private func field(_ title: @autoclosure @escaping () -> String,
                        value: @escaping (PreferencesWindowController) -> String,
                        commit: @escaping (PreferencesWindowController, String) -> Bool) -> NSTextField {
         let field = NSTextField()
@@ -202,14 +306,15 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
             let text = value(owner)
             if field.currentEditor() == nil && field.stringValue != text { field.stringValue = text }
         }
-        field.setAccessibilityLabel(title)
+        field.setAccessibilityLabel(title())
+        localizers.append { _ in field.setAccessibilityLabel(title()) }
         return field
     }
 
-    private func numberField(_ title: String, _ bounds: ClosedRange<Double>, integral: Bool = false,
+    private func numberField(_ title: @autoclosure @escaping () -> String, _ bounds: ClosedRange<Double>, integral: Bool = false,
                              get: @escaping (PreferencesWindowController) -> Double,
                              set: @escaping (PreferencesWindowController, Double) -> Void) -> NSTextField {
-        field(title, value: { String(format: "%.8g", get($0)) }) { owner, input in
+        field(title(), value: { String(format: "%.8g", get($0)) }) { owner, input in
             guard let value = Double(input), bounds.contains(value),
                   !integral || value.rounded() == value else { return false }
             // Identical formatted values preserve full precision in older settings.
@@ -218,21 +323,21 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         }
     }
 
-    private func number(_ title: String, _ key: WritableKeyPath<LumenSettings, Double>,
+    private func number(_ title: @autoclosure @escaping () -> String, _ key: WritableKeyPath<LumenSettings, Double>,
                         _ bounds: ClosedRange<Double>, unit: Double = 1) -> NSView {
-        row(title, numberField(title, bounds, get: { $0.settings[keyPath: key] / unit },
+        row(title(), numberField(title(), bounds, get: { $0.settings[keyPath: key] / unit },
                                set: { owner, value in owner.edit { $0[keyPath: key] = value * unit } }))
     }
 
-    private func integer(_ title: String, _ key: WritableKeyPath<LumenSettings, Int>,
+    private func integer(_ title: @autoclosure @escaping () -> String, _ key: WritableKeyPath<LumenSettings, Int>,
                          _ bounds: ClosedRange<Int>) -> NSView {
-        row(title, numberField(title, Double(bounds.lowerBound)...Double(bounds.upperBound), integral: true,
+        row(title(), numberField(title(), Double(bounds.lowerBound)...Double(bounds.upperBound), integral: true,
                                get: { Double($0.settings[keyPath: key]) },
                                set: { owner, value in owner.edit { $0[keyPath: key] = Int(value) } }))
     }
 
-    private func time(_ title: String, _ key: WritableKeyPath<LumenSettings, Int>) -> NSView {
-        row(title, field(title, value: { owner in
+    private func time(_ title: @autoclosure @escaping () -> String, _ key: WritableKeyPath<LumenSettings, Int>) -> NSView {
+        row(title(), field(title(), value: { owner in
             let minutes = owner.settings[keyPath: key]
             return String(format: "%02d:%02d", minutes / 60, minutes % 60)
         }, commit: { owner, input in
@@ -246,7 +351,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
 
     private func rhythmTab() -> [NSView] {
         let presets: [RhythmPreset] = [.twentyTwentyTwenty, .pomodoro, .deepWork]
-        let preset = choice("节律预设", ["20-20-20", "番茄专注", "深度工作", "自定义"],
+        let preset = choice(L10n.rhythmPreset, L10n.presetOptions,
                             get: { presets.firstIndex(of: $0.settings.preset) ?? 3 }) { owner, index in
             owner.edit { next in
                 if presets.indices.contains(index) { next.preset = presets[index] }
@@ -259,22 +364,22 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
             }
         }
         let custom = column([
-            customDuration("专注（分钟）", 1.0 / 60...1440, get: { $0.focusSeconds / 60 }) { $0.focus = $1 * 60 },
-            customDuration("短休（秒）", 1...86_400, get: { $0.shortBreakSeconds }) { $0.short = $1 },
-            customDuration("长休（分钟，0 为关闭）", 0...1440, get: { ($0.longBreakSeconds ?? 0) / 60 }) {
+            customDuration(L10n.focusMinutesField, 1.0 / 60...1440, get: { $0.focusSeconds / 60 }) { $0.focus = $1 * 60 },
+            customDuration(L10n.shortBreakSeconds, 1...86_400, get: { $0.shortBreakSeconds }) { $0.short = $1 },
+            customDuration(L10n.longBreakMinutes, 0...1440, get: { ($0.longBreakSeconds ?? 0) / 60 }) {
                 $0.long = $1 == 0 ? nil : $1 * 60
             },
-            customDuration("长休触发轮次（0 为关闭）", 0...1000, integral: true,
+            customDuration(L10n.longBreakRounds, 0...1000, integral: true,
                            get: { Double($0.roundsBeforeLongBreak ?? 0) }) {
                 $0.rounds = $1 == 0 ? nil : Int($1)
             }
         ])
         refreshers.append { custom.isHidden = presets.contains($0.settings.preset) }
-        let preBreak = numberField("休息前预告（秒）", 1...3600, get: { $0.settings.preBreakDurationSeconds }) {
+        let preBreak = numberField(L10n.preBreakSeconds, 1...3600, get: { $0.settings.preBreakDurationSeconds }) {
             owner, value in owner.edit { $0.preBreakDurationSeconds = value }
         }
         preBreakField = preBreak
-        let t1 = numberField("短阈值 T1（分钟）", 1.0 / 60...1440,
+        let t1 = numberField(L10n.idleShortThreshold, 1.0 / 60...1440,
                              get: { $0.settings.idleConfig.shortIdleThresholdSeconds / 60 }) { owner, value in
             owner.edit {
                 $0.idleConfig.shortIdleThresholdSeconds = value * 60
@@ -282,50 +387,50 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
             }
         }
         idleShortField = t1
-        let t2 = numberField("长阈值 T2（分钟）", 1.0 / 60...1440,
+        let t2 = numberField(L10n.idleLongThreshold, 1.0 / 60...1440,
                              get: { $0.settings.idleConfig.longIdleThresholdSeconds / 60 }) { owner, value in
             owner.edit { $0.idleConfig.longIdleThresholdSeconds = max($0.idleConfig.shortIdleThresholdSeconds, value * 60) }
         }
         let effective = detail("")
         refreshers.append { owner in
             let seconds = owner.settings.idleConfig.effectiveLongIdleThreshold(for: owner.settings.preset.maxBreakDuration)
-            effective.stringValue = String(format: "实际生效的 T2 为 %.4g 分钟，取 T2 与当前最长休息时长中的较大值。", seconds / 60)
+            effective.stringValue = L10n.effectiveIdleThreshold(minutes: seconds / 60)
         }
-        let enforcement = choice("休息模式", ["可跳过", "强制"],
+        let enforcement = choice(L10n.breakMode, L10n.breakModeOptions,
                                  get: { $0.settings.arbiterConfig.enforcementMode == .skippable ? 0 : 1 }) {
             owner, index in
             let skippable = index == 0
             guard skippable != (owner.settings.arbiterConfig.enforcementMode == .skippable) else { return }
             owner.edit { $0.arbiterConfig.enforcementMode = skippable ? .skippable : .defaultEnforced }
         }
-        let escapeField = numberField("长按逃生（秒）", 1...60, get: { owner in
+        let escapeField = numberField(L10n.holdToExitSeconds, 1...60, get: { owner in
             if case .enforced(let seconds) = owner.settings.arbiterConfig.enforcementMode { return seconds }
             return 5
         }, set: { owner, value in owner.edit { $0.arbiterConfig.enforcementMode = .enforced(escapeHoldSeconds: value) } })
         refreshers.append { escapeField.isEnabled = $0.settings.arbiterConfig.enforcementMode != .skippable }
         let policies: [FullscreenPolicy] = [.overlayThrough, .cornerHUDForExcluded, .deferForExcluded]
-        return [heading("节律"), preset, custom, row("休息前预告（秒）", preBreak),
-                heading("眨眼微提示"), toggle("启用眨眼微提示", \.blinkConfig.enabled),
-                number("间隔（分钟）", \.blinkConfig.intervalSeconds, 1.0 / 60...1440, unit: 60),
-                number("提示时长（秒）", \.blinkConfig.durationSeconds, 0.5...60),
-                heading("空闲"), row("短阈值 T1（分钟，冻结计时）", t1),
-                row("长阈值 T2（分钟，自然休息重置）", t2), effective,
-                heading("休息策略"),
-                number("打字流宽限窗口（秒）", \.arbiterConfig.typingGraceWindowSeconds, 0...3600),
-                number("最大打字宽限（秒）", \.arbiterConfig.maxTypingGraceSeconds, 0...3600),
-                number("会议冷却（秒）", \.arbiterConfig.meetingCooldownSeconds, 0...3600),
-                number("连续延后上限（分钟）", \.arbiterConfig.maxTotalDeferredSeconds, 0...1440, unit: 60),
-                enforcement, row("长按逃生（秒）", escapeField),
-                choice("全屏策略", ["全屏穿透", "白名单角落 HUD", "白名单延后"],
+        return [heading(L10n.rhythm), preset, custom, row(L10n.preBreakSeconds, preBreak),
+                heading(L10n.blinkPrompts), toggle(L10n.enableBlinkPrompts, \.blinkConfig.enabled),
+                number(L10n.blinkInterval, \.blinkConfig.intervalSeconds, 1.0 / 60...1440, unit: 60),
+                number(L10n.blinkDuration, \.blinkConfig.durationSeconds, 0.5...60),
+                heading(L10n.idle), row(L10n.idleShortThreshold, t1),
+                row(L10n.idleLongThreshold, t2), effective,
+                heading(L10n.breakPolicy),
+                number(L10n.typingGraceWindow, \.arbiterConfig.typingGraceWindowSeconds, 0...3600),
+                number(L10n.maxTypingGrace, \.arbiterConfig.maxTypingGraceSeconds, 0...3600),
+                number(L10n.meetingCooldown, \.arbiterConfig.meetingCooldownSeconds, 0...3600),
+                number(L10n.maxDeferral, \.arbiterConfig.maxTotalDeferredSeconds, 0...1440, unit: 60),
+                enforcement, row(L10n.holdToExitSeconds, escapeField),
+                choice(L10n.fullscreenPolicy, L10n.fullscreenOptions,
                        get: { policies.firstIndex(of: $0.settings.arbiterConfig.fullscreenPolicy) ?? 0 }) {
                     owner, index in owner.edit { $0.arbiterConfig.fullscreenPolicy = policies[index] }
                 }]
     }
 
-    private func customDuration(_ title: String, _ bounds: ClosedRange<Double>, integral: Bool = false,
+    private func customDuration(_ title: @autoclosure @escaping () -> String, _ bounds: ClosedRange<Double>, integral: Bool = false,
                                 get: @escaping (RhythmPreset) -> Double,
                                 set: @escaping (inout (focus: Double, short: Double, long: Double?, rounds: Int?), Double) -> Void) -> NSView {
-        row(title, numberField(title, bounds, integral: integral, get: { get($0.settings.preset) }) { owner, value in
+        row(title(), numberField(title(), bounds, integral: integral, get: { get($0.settings.preset) }) { owner, value in
             owner.edit { next in
                 guard case .custom(let focus, let short, let long, let rounds) = next.preset else { return }
                 var durations = (focus: focus, short: short, long: long, rounds: rounds)
@@ -339,27 +444,27 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     private func colorTab() -> [NSView] {
         let kelvin = EyeShieldConstants.minKelvin...EyeShieldConstants.maxKelvin
         let brightness = (EyeShieldConstants.minBrightness * 100)...(EyeShieldConstants.maxBrightness * 100)
-        let manualNote = detail("手动固定模式下的色温与亮度可在菜单栏面板滑块中实时微调，或在下方直接输入。")
-        let manualKelvin = numberField("手动色温（K）", Double(kelvin.lowerBound)...Double(kelvin.upperBound), integral: true, get: { owner in
+        let manualNote = detail(L10n.manualScheduleNote)
+        let manualKelvin = numberField(L10n.manualKelvin, Double(kelvin.lowerBound)...Double(kelvin.upperBound), integral: true, get: { owner in
             if case .manual(let value, _) = owner.settings.eyeShieldConfig.mode { return Double(value) }
             return Double(owner.manualColor.kelvin)
         }, set: { owner, value in
             owner.edit { $0.eyeShieldConfig.mode = .manual(kelvin: Int(value), brightness: owner.manualColor.brightness) }
         })
-        let manualBrightness = numberField("手动亮度（%）", brightness, get: { owner in
+        let manualBrightness = numberField(L10n.manualBrightness, brightness, get: { owner in
             if case .manual(_, let value) = owner.settings.eyeShieldConfig.mode { return value * 100 }
             return owner.manualColor.brightness * 100
         }, set: { owner, value in
             owner.edit { $0.eyeShieldConfig.mode = .manual(kelvin: owner.manualColor.kelvin, brightness: value * 0.01) }
         })
-        let manualControls = column([manualNote, row("手动色温（K）", manualKelvin), row("手动亮度（%）", manualBrightness)])
+        let manualControls = column([manualNote, row(L10n.manualKelvin, manualKelvin), row(L10n.manualBrightness, manualBrightness)])
         refreshers.append { owner in
             if case .manual = owner.settings.eyeShieldConfig.mode { manualControls.isHidden = false }
             else { manualControls.isHidden = true }
         }
         return [
-            toggle("启用护眼", \.eyeShieldConfig.isEnabled),
-            choice("当前模式", ["起床锚定", "定时曲线", "手动固定"], get: {
+            toggle(L10n.enableEyeShield, \.eyeShieldConfig.isEnabled),
+            choice(L10n.currentMode, L10n.scheduleOptions, get: {
                 switch $0.settings.eyeShieldConfig.mode {
                 case .wakeUpAnchor: return 0
                 case .scheduled: return 1
@@ -369,31 +474,31 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
                 owner.edit { $0.applyEyeShieldScheduleKind(index, fallbackManual: owner.manualColor) }
             }),
             manualControls,
-            heading("起床锚定"),
-            time("起床时间（HH:mm）", \.wakeUpAnchorSchedule.wakeUpMinute),
-            number("清醒总时长（小时）", \.wakeUpAnchorSchedule.awakeHours, 1...24),
-            number("睡前过渡（小时）", \.wakeUpAnchorSchedule.transitionHours, 0...24),
-            integer("日间色温（K）", \.wakeUpAnchorSchedule.dayKelvin, kelvin),
-            number("日间亮度（%）", \.wakeUpAnchorSchedule.dayBrightness, brightness, unit: 0.01),
-            integer("夜间色温（K）", \.wakeUpAnchorSchedule.nightKelvin, kelvin),
-            number("夜间亮度（%）", \.wakeUpAnchorSchedule.nightBrightness, brightness, unit: 0.01),
-            heading("定时曲线"),
-            time("入夜时间（HH:mm）", \.timedSchedule.nightStartMinute),
-            time("日出时间（HH:mm）", \.timedSchedule.nightEndMinute),
-            integer("过渡（分钟）", \.timedSchedule.transitionMinutes, 0...720),
-            integer("日间色温（K）", \.timedSchedule.dayKelvin, kelvin),
-            number("日间亮度（%）", \.timedSchedule.dayBrightness, brightness, unit: 0.01),
-            integer("夜间色温（K）", \.timedSchedule.nightKelvin, kelvin),
-            number("夜间亮度（%）", \.timedSchedule.nightBrightness, brightness, unit: 0.01),
-            heading("暗室与 Night Shift"),
-            toggle("启用暗室双低联动", \.eyeShieldConfig.darkRoomCouplingEnabled),
-            integer("触发色温阈值（K）", \.eyeShieldConfig.darkRoomCouplingThresholdKelvin, kelvin),
-            number("最大降亮比例（%）", \.eyeShieldConfig.darkRoomMaxBrightnessReduction, 0...100, unit: 0.01),
-            choice("Night Shift 冲突策略", ["冲突时提示并允许手动切换", "自动暂避 Night Shift"],
+            heading(L10n.scheduleWakeUp),
+            time(L10n.wakeTime, \.wakeUpAnchorSchedule.wakeUpMinute),
+            number(L10n.awakeHours, \.wakeUpAnchorSchedule.awakeHours, 1...24),
+            number(L10n.bedtimeTransition, \.wakeUpAnchorSchedule.transitionHours, 0...24),
+            integer(L10n.dayKelvin, \.wakeUpAnchorSchedule.dayKelvin, kelvin),
+            number(L10n.dayBrightness, \.wakeUpAnchorSchedule.dayBrightness, brightness, unit: 0.01),
+            integer(L10n.nightKelvin, \.wakeUpAnchorSchedule.nightKelvin, kelvin),
+            number(L10n.nightBrightness, \.wakeUpAnchorSchedule.nightBrightness, brightness, unit: 0.01),
+            heading(L10n.scheduleTimed),
+            time(L10n.nightStart, \.timedSchedule.nightStartMinute),
+            time(L10n.nightEnd, \.timedSchedule.nightEndMinute),
+            integer(L10n.transitionMinutes, \.timedSchedule.transitionMinutes, 0...720),
+            integer(L10n.dayKelvin, \.timedSchedule.dayKelvin, kelvin),
+            number(L10n.dayBrightness, \.timedSchedule.dayBrightness, brightness, unit: 0.01),
+            integer(L10n.nightKelvin, \.timedSchedule.nightKelvin, kelvin),
+            number(L10n.nightBrightness, \.timedSchedule.nightBrightness, brightness, unit: 0.01),
+            heading(L10n.darkRoomAndNightShift),
+            toggle(L10n.enableDarkRoomCoupling, \.eyeShieldConfig.darkRoomCouplingEnabled),
+            integer(L10n.darkRoomThreshold, \.eyeShieldConfig.darkRoomCouplingThresholdKelvin, kelvin),
+            number(L10n.darkRoomMaxReduction, \.eyeShieldConfig.darkRoomMaxBrightnessReduction, 0...100, unit: 0.01),
+            choice(L10n.nightShiftPolicy, L10n.nightShiftOptions,
                    get: { $0.settings.yieldToNightShift ? 1 : 0 }) { owner, index in
                 owner.edit { $0.yieldToNightShift = index == 1 }
             },
-            heading("单屏校准")
+            heading(L10n.displayCalibration)
         ] + calibrationRows()
     }
 
@@ -420,28 +525,28 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         }
         displayMenu.isEnabled = !displays.isEmpty
         calibrationFields.isHidden = displays.isEmpty
-        displayUUID.stringValue = selectedDisplay?.uuidString ?? "没有可校准的在线显示器"
+        displayUUID.stringValue = selectedDisplay?.uuidString ?? L10n.noOnlineDisplays
     }
 
     private func calibrationRows() -> [NSView] {
-        guard !dryDisplay else { return [detail("干运行模式下无法预览显示器校准。")] }
+        guard !dryDisplay else { return [detail(L10n.dryCalibrationUnavailable)] }
         bind(displayMenu) { owner, _ in owner.refresh() }
-        let kelvin = numberField("色温偏移（K）", -1500...1500, integral: true, get: {
+        let kelvin = numberField(L10n.displayKelvinOffset, -1500...1500, integral: true, get: {
             Double($0.calibration.kelvinDelta)
         }, set: { owner, value in owner.editCalibration { $0.kelvinDelta = Int(value) } })
-        let brightness = numberField("亮度倍率", 0.5...1.5, get: { $0.calibration.brightnessScale },
+        let brightness = numberField(L10n.displayBrightnessScale, 0.5...1.5, get: { $0.calibration.brightnessScale },
                                      set: { owner, value in owner.editCalibration { $0.brightnessScale = value } })
         calibrationFields.orientation = .vertical
         calibrationFields.alignment = .width
         calibrationFields.spacing = 9
-        calibrationFields.addArrangedSubview(row("色温偏移（K）", kelvin))
-        calibrationFields.addArrangedSubview(row("亮度倍率", brightness))
-        let reset = ActionButton("重置全部校准") { [weak self] in
+        calibrationFields.addArrangedSubview(row(L10n.displayKelvinOffset, kelvin))
+        calibrationFields.addArrangedSubview(row(L10n.displayBrightnessScale, brightness))
+        let reset = localizedButton({ L10n.resetCalibration }) { [weak self] in
             guard let self = self else { return }
             self.onChange(self.settings, [:])
         }
         refreshers.append { reset.isEnabled = !$0.calibrations.isEmpty }
-        return [row("在线显示器", displayMenu), displayUUID, calibrationFields, reset]
+        return [row(L10n.onlineDisplays, displayMenu), displayUUID, calibrationFields, reset]
     }
 
     private var calibration: DisplayCalibrationOffset {
@@ -464,50 +569,117 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         color.onChange = { [weak self] ids in self?.edit { $0.excludedColorBundleIDs = ids } }
         fullscreenList = fullscreen
         colorList = color
-        return [heading("全屏退避白名单"), fullscreen,
-                heading("专业色彩退避白名单"), detail("内置专业软件（只读）"),
+        return [heading(L10n.fullscreenAllowlist), fullscreen,
+                heading(L10n.colorAllowlist), detail(L10n.builtInColorApps),
                 detail(LumenSettings.defaultColorBundleIDs.sorted().joined(separator: "\n")),
-                detail("用户自定义"), color]
+                detail(L10n.customColorApps), color]
+    }
+
+    private func localizedButton(_ title: @escaping () -> String, action: @escaping () -> Void) -> ActionButton {
+        let button = ActionButton(title(), action: action)
+        localizers.append { _ in button.title = title() }
+        return button
     }
 
     private func generalTab() -> [NSView] {
         let modes = StatusBarDisplayMode.allCases
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        let finder = ActionButton("在 Finder 中打开配置目录") { [weak self] in
+        let finder = localizedButton({ L10n.openSupportDirectory }) { [weak self] in
             if let directory = self?.configDirectory { NSWorkspace.shared.open(directory) }
         }
         finder.isEnabled = configDirectory != nil
-        let reset = ActionButton("恢复默认设置…") { [weak self] in self?.confirmReset() }
+        let reset = localizedButton({ L10n.resetSettingsButton }) { [weak self] in self?.confirmReset() }
+        let guidance = localizedButton({ L10n.revisitOnboarding }) { [weak self] in self?.onRevisitOnboarding() }
         startupNotice.maximumNumberOfLines = 0
-        reportStartup(nil)
+        wallpaperNotice.font = .systemFont(ofSize: 11)
+        wallpaperNotice.textColor = .systemOrange
+        updateNotices()
         return [
-            choice("状态栏样式", ["环 + 倒计时", "仅环", "纯图标"],
+            choice(L10n.language, L10n.languageOptions,
+                   get: { AppLanguage.allCases.firstIndex(of: $0.settings.language) ?? 0 }) { owner, index in
+                owner.setLanguage(AppLanguage.allCases[index])
+            },
+            choice(L10n.statusBarStyle, L10n.statusBarOptions,
                    get: { modes.firstIndex(of: $0.settings.statusBarMode) ?? 0 }) { owner, index in
                 owner.edit { $0.statusBarMode = modes[index] }
             },
-            toggle("全局应急复位热键", \.globalResetHotkeyEnabled),
-            detail("按 Cmd + Ctrl + Option + R 立即恢复系统色彩并关闭休息遮罩。"),
-            toggle("登录时启动 LumenRest", \.launchAtLogin), startupNotice,
-            heading("版本与存储"),
-            detail("LumenRest \(version)" + (build.map { "（\($0)）" } ?? "")),
+            toggle(L10n.emergencyShortcut, \.globalResetHotkeyEnabled),
+            detail(L10n.emergencyShortcutHelp),
+            toggle(L10n.launchAtLogin, \.launchAtLogin), startupNotice, guidance,
+            heading(L10n.breakBackgroundSection)
+        ] + wallpaperRows() + [
+            heading(L10n.versionAndStorage),
+            detail(L10n.versionLabel(version: version ?? L10n.developmentVersion, build: build)),
             detail("~/Library/Application Support/LumenRest"), finder, reset
         ]
+    }
+
+    private func wallpaperRows() -> [NSView] {
+        let styles = BreakBackgroundStyle.allCases
+        let style = choice(L10n.backgroundStyle, L10n.backgroundOptions,
+                           get: { styles.firstIndex(of: $0.settings.breakBackgroundStyle) ?? 0 }) { owner, index in
+            owner.edit { $0.breakBackgroundStyle = styles[index] }
+        }
+        let image = NSImageView()
+        image.imageScaling = .scaleProportionallyDown
+        let preview = HIGCardView()
+        preview.wantsLayer = true
+        preview.layer?.cornerRadius = 10
+        preview.layer?.masksToBounds = true
+        preview.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        preview.heightAnchor.constraint(equalToConstant: 96).isActive = true
+        pin(image, inside: preview, horizontal: 1, vertical: 1)
+        let choose = ActionButton("") { [weak self] in self?.onPickWallpaper() }
+        let remove = localizedButton({ L10n.wallpaperRemove }) { [weak self] in self?.onRemoveWallpaper() }
+        let buttons = stack([choose, remove], spacing: 5)
+        buttons.alignment = .leading
+        let body = stack([preview, buttons, NSView()], axis: .horizontal)
+        let hint = detail(L10n.wallpaperHint)
+        let unset = detail(L10n.wallpaperUnset)
+        let controls = column([body, hint, unset])
+        var loadedFilename: String?
+        refreshers.append { owner in
+            let filename = owner.settings.customBreakImageFilename
+            if filename != loadedFilename {
+                loadedFilename = filename
+                image.image = owner.wallpaperStore.loadCGImage(filename: filename, maxPixelSize: 320)
+                    .map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+            }
+            choose.title = filename == nil ? L10n.wallpaperChoose : L10n.wallpaperReplace
+            remove.isEnabled = filename != nil
+            unset.isHidden = image.image != nil
+            controls.isHidden = owner.settings.breakBackgroundStyle != .customImage && filename == nil
+        }
+        return [style, controls, wallpaperNotice]
+    }
+
+    private func setLanguage(_ language: AppLanguage) { edit { $0.language = language } }
+
+    func smokeSelectLanguage(_ language: AppLanguage) { setLanguage(language) }
+
+    func smokeSetCustomWallpaper(filename: String?) {
+        edit {
+            $0.customBreakImageFilename = filename
+            $0.breakBackgroundStyle = filename == nil ? .dynamicSky : .customImage
+        }
     }
 
     private func resetToDefaults() {
         var defaults = LumenSettings()
         defaults.launchAtLogin = settings.launchAtLogin
+        defaults.language = settings.language
+        defaults.hasCompletedOnboarding = true
         onChange(defaults, [:])
     }
 
     private func confirmReset() {
         guard let window = window else { return }
         let alert = NSAlert()
-        alert.messageText = "恢复默认设置？"
-        alert.informativeText = "此操作会清除自定义白名单和显示器校准，并恢复应用内所有偏好设置（不影响系统登录启动项）。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "恢复默认")
+        alert.messageText = L10n.resetSettingsTitle
+        alert.informativeText = L10n.resetSettingsMessage
+        alert.addButton(withTitle: L10n.cancel)
+        alert.addButton(withTitle: L10n.resetSettingsConfirm)
         alert.beginSheetModal(for: window) { [weak self] response in
             if response == .alertSecondButtonReturn { self?.resetToDefaults() }
         }
@@ -548,7 +720,9 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
     private let table = NSTableView()
     private let input = NSTextField()
     private let notice = label(size: 11, color: .systemOrange)
-    private let remove = ActionButton("移除选中项") {}
+    private let remove = ActionButton("") {}
+    private var localizers: [() -> Void] = []
+    private var message: (() -> String)?
     private var items: [String] = []
 
     init(reserved: Set<String> = []) {
@@ -562,20 +736,20 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
         scroller.heightAnchor.constraint(equalToConstant: 100).isActive = true
 
         let idColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("BundleID"))
-        idColumn.title = "Bundle ID"
+        idColumn.title = L10n.allowlistBundleID
         table.addTableColumn(idColumn)
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-        table.setAccessibilityLabel("白名单 Bundle ID")
+        table.setAccessibilityLabel(L10n.allowlistBundleID)
         table.delegate = self
         table.dataSource = self
 
         input.placeholderString = "com.example.app"
-        input.setAccessibilityLabel("手动输入 Bundle ID")
+        input.setAccessibilityLabel(L10n.enterBundleID)
         input.target = self
         input.action = #selector(addInput)
-        let add = ActionButton("添加") { [weak self] in self?.addInput() }
-        let browse = ActionButton("选择 .app 应用…") { [weak self] in self?.chooseBundle() }
-        let running = ActionButton("从当前运行应用添加") {}
+        let add = ActionButton(L10n.add) { [weak self] in self?.addInput() }
+        let browse = ActionButton(L10n.chooseAppButton) { [weak self] in self?.chooseBundle() }
+        let running = ActionButton(L10n.addRunningApp) {}
         running.actionHandler = { [weak self, weak running] in
             if let button = running { self?.showRunningApps(from: button) }
         }
@@ -587,10 +761,20 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
             self.onChange(next)
         }
         remove.isEnabled = false
-        let methods = stack([browse, running, remove], axis: .horizontal)
-        methods.setContentHuggingPriority(.required, for: .horizontal)
-        let controls = stack([methods, NSView()], axis: .horizontal)
-        let column = stack([scroller, controls, stack([input, add], axis: .horizontal), notice], spacing: 6)
+        for button in [browse, running, remove, add] { button.controlSize = .small }
+        let controls = stack([browse, running, NSView()], axis: .horizontal, spacing: 4)
+        let column = stack([scroller, stack([remove, NSView()], axis: .horizontal), controls,
+                            stack([input, add], axis: .horizontal), notice], spacing: 6)
+        localizers.append { [table, input, remove] in
+            idColumn.title = L10n.allowlistBundleID
+            table.setAccessibilityLabel(L10n.allowlistBundleID)
+            input.setAccessibilityLabel(L10n.enterBundleID)
+            add.title = L10n.add
+            browse.title = L10n.chooseAppButton
+            running.title = L10n.addRunningApp
+            remove.title = L10n.removeSelected
+        }
+        relocalize()
         column.alignment = .width
         report(nil)
         pin(column, inside: self, horizontal: 0, vertical: 0)
@@ -637,11 +821,11 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
               id.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty }),
               id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
                                   (97...122).contains($0) || $0 == 45 || $0 == 46 }) else {
-            report("请输入有效的 Bundle ID，例如 com.example.app。")
+            report { L10n.invalidBundleID }
             return false
         }
         guard !reserved.contains(id), !items.contains(id) else {
-            report("此应用已在白名单中。")
+            report { L10n.duplicateBundleID }
             return false
         }
         report(nil)
@@ -653,21 +837,27 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
         return true
     }
 
-    private func report(_ message: String?) {
-        notice.stringValue = message ?? ""
+    func relocalize() {
+        localizers.forEach { $0() }
+        notice.stringValue = message?() ?? ""
         notice.isHidden = message == nil
+    }
+
+    private func report(_ message: (() -> String)?) {
+        self.message = message
+        relocalize()
     }
 
     private func chooseBundle() {
         guard let window = window else { return }
         let panel = NSOpenPanel()
-        panel.title = "选择应用"
+        panel.title = L10n.chooseAppTitle
         panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let self = self else { return }
             guard let url = panel.url, let id = Bundle(url: url)?.bundleIdentifier else {
-                self.report("无法读取所选应用的 Bundle ID。")
+                self.report { L10n.missingBundleID }
                 return
             }
             self.add(id)
@@ -687,7 +877,7 @@ private final class BundleWhitelist: NSView, NSTableViewDataSource, NSTableViewD
             item.target = self
             item.representedObject = id
         }
-        if menu.items.isEmpty { menu.addItem(withTitle: "当前没有可添加的运行应用", action: nil, keyEquivalent: "") }
+        if menu.items.isEmpty { menu.addItem(withTitle: L10n.noRunningApps, action: nil, keyEquivalent: "") }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height), in: button)
     }
 

@@ -5,9 +5,15 @@ final class Persistence {
     private let directory: URL
     private let queue = DispatchQueue(label: "LumenRest.persistence", qos: .utility)
 
-    init() {
-        directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    static var defaultSupportDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("LumenRest", isDirectory: true)
+    }
+
+    var supportDirectory: URL { directory }
+
+    init() {
+        directory = Self.defaultSupportDirectory
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {

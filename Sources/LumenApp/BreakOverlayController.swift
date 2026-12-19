@@ -16,7 +16,23 @@ final class BreakOverlayController {
     private var retiring: [Int: RestPanel] = [:]
     private var layout: Layout?
     private var face: BreakFace?
-    private var skies: [SkyView] = []
+    var onChangeBackground: (BreakBackgroundStyle) -> Void = { _ in }
+    var onPickWallpaper: () -> Void = {}
+    private var backdrops: [BreakBackdropHostView] = []
+    private var background: Background?
+
+    private struct Background: Equatable {
+        let style: BreakBackgroundStyle
+        let filename: String?
+        let maxPixelSize: Int
+    }
+
+    var displayedBackground: BreakBackgroundStyle? { backdrops.first?.displayedStyle }
+    func restoreKeyboardFocus() {
+        if let main = panels[0], main.canBecomeKey { main.makeKey() }
+    }
+
+    var panelIDs: Set<ObjectIdentifier> { Set(panels.values.map(ObjectIdentifier.init)) }
     private var escapeMonitor: Any?
     private var previousEscape: TimeInterval?
     private let clockFormat = DateFormatter()
@@ -29,26 +45,44 @@ final class BreakOverlayController {
     }
 
     func update(kind: BreakKind, remaining: Double, total: Double, presentation: BreakPresentation,
-                controls: BreakControls, date: Date, calendar: Calendar) {
+                controls: BreakControls, date: Date, calendar: Calendar,
+                backgroundStyle: BreakBackgroundStyle, wallpaperFilename: String?, maxPixelSize: Int,
+                wallpaperLoader: (String?, Int) -> CGImage?) {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { close(animated: false); return }
         let full = presentation != .cornerHUD
         let next = Layout(kind: kind, presentation: presentation, controls: controls,
                           frames: screens.map(\.frame), safeFrames: screens.map(\.visibleFrame))
-        if layout != next {
+        let rebuild = layout != next
+        if rebuild {
             close(animated: false)
             layout = next
             build(next, full: full, elapsed: max(0, total - remaining))
         }
         let clock = clockFormat.string(from: date)
         let hour = calendar.component(.hour, from: date)
-        skies.forEach { $0.update(hour: hour, clock: clock) }
+        let custom = backgroundStyle == .customImage
+        let requested = Background(style: backgroundStyle, filename: custom ? wallpaperFilename : nil,
+                                   maxPixelSize: custom ? maxPixelSize : 0)
+        if full && background != requested {
+            let image = custom ? wallpaperLoader(wallpaperFilename, maxPixelSize) : nil
+            for (index, host) in backdrops.enumerated() {
+                host.setStyle(backgroundStyle, image: image, secondary: index > 0,
+                              hour: hour, clockText: clock, animated: !rebuild)
+            }
+            background = requested
+            face?.backgroundStyle = backgroundStyle
+        } else {
+            backdrops.forEach { $0.update(hour: hour, clockText: clock) }
+        }
         face?.update(remaining: remaining, elapsed: max(0, total - remaining), clock: clock)
     }
 
     private func build(_ layout: Layout, full: Bool, elapsed: Double) {
         let face = BreakFace(kind: layout.kind, full: full, controls: layout.controls, elapsed: elapsed)
         face.onAction = { [weak self] action in self?.onAction(action) }
+        face.onBackground = { [weak self] in self?.onChangeBackground($0) }
+        face.onPickWallpaper = { [weak self] in self?.onPickWallpaper() }
         self.face = face
         for (index, frame) in layout.frames.enumerated() {
             guard full || index == 0 else { break }
@@ -58,8 +92,8 @@ final class BreakOverlayController {
             let panel = RestPanel(frame: full ? frame : cardFrame, acceptsKeyboard: full && main)
             panel.hasShadow = !full
             if full {
-                let sky = SkyView(secondary: !main)
-                skies.append(sky)
+                let sky = BreakBackdropHostView()
+                backdrops.append(sky)
                 if main { pin(face, inside: sky, horizontal: 20, vertical: 24) }
                 panel.contentView = sky
             } else {
@@ -92,9 +126,9 @@ final class BreakOverlayController {
         }
     }
 
-    func report(_ message: String) {
-        face?.report(message)
-    }
+    func report(_ message: @escaping () -> String) { face?.report(message) }
+
+    func relocalize() { face?.relocalize() }
 
     func close(animated: Bool = true) {
         if let monitor = escapeMonitor { NSEvent.removeMonitor(monitor) }
@@ -103,7 +137,9 @@ final class BreakOverlayController {
         layout = nil
         face?.stop()
         face = nil
-        skies.removeAll()
+        background = nil
+        for host in backdrops { host.releaseResources() }
+        backdrops.removeAll()
         if !animated {
             retiring.values.forEach { $0.dispose() }
             retiring.removeAll()
@@ -128,66 +164,6 @@ final class BreakOverlayController {
     }
 }
 
-private final class SkyView: NSVisualEffectView {
-    private let gradient = CAGradientLayer()
-    private let clock = label(size: 15, weight: .medium, color: .white.withAlphaComponent(0.82), digits: true)
-    private var palette: Int?
-
-    init(secondary: Bool) {
-        super.init(frame: .zero)
-        material = .fullScreenUI
-        blendingMode = .behindWindow
-        state = .active
-        wantsLayer = true
-        gradient.startPoint = CGPoint(x: 0.1, y: 1)
-        gradient.endPoint = CGPoint(x: 0.83, y: 0)
-        gradient.locations = [0, 0.54, 1]
-        layer?.insertSublayer(gradient, at: 0)
-        if secondary {
-            addSubview(clock)
-            clock.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                clock.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -34),
-                clock.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -24)
-            ])
-        }
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        gradient.frame = bounds
-        CATransaction.commit()
-    }
-
-    func update(hour: Int, clock time: String) {
-        clock.stringValue = time
-        let palette: Int
-        switch hour {
-        case 5..<9: palette = 0
-        case 9..<17: palette = 1
-        case 17..<21: palette = 2
-        default: palette = 3
-        }
-        guard self.palette != palette else { return }
-        self.palette = palette
-        let palettes: [[UInt32]] = [
-            [0x334968, 0x645873, 0x9D7778],
-            [0x26465E, 0x3C666E, 0x648583],
-            [0x2C324E, 0x574257, 0x86636B],
-            [0x141E35, 0x233748, 0x365258]
-        ]
-        gradient.colors = palettes[palette].map {
-            NSColor(srgbRed: CGFloat(($0 >> 16) & 255) / 255,
-                    green: CGFloat(($0 >> 8) & 255) / 255,
-                    blue: CGFloat($0 & 255) / 255, alpha: 0.90).cgColor
-        }
-    }
-}
-
 private final class BreakFace: NSView {
     var onAction: (BreakAction) -> Void = { _ in }
     private let time: NSTextField
@@ -196,34 +172,54 @@ private final class BreakFace: NSView {
     private let feedback: NSTextField
     private let kind: BreakKind
     private let full: Bool
+    var onBackground: (BreakBackgroundStyle) -> Void = { _ in }
+    var onPickWallpaper: () -> Void = {}
+    var backgroundStyle: BreakBackgroundStyle = .dynamicSky
+    private var localizers: [() -> Void] = []
+    private var feedbackText: (() -> String)?
+    private let allowsPicking: Bool
     private var halo: BreathHalo?
     private var hold: HoldEscapeButton?
 
     init(kind: BreakKind, full: Bool, controls: BreakControls, elapsed: Double) {
         self.kind = kind
         self.full = full
+        allowsPicking = controls == .skippable
         time = label(size: full ? 64 : 26, weight: .light, color: full ? .white : .labelColor, digits: true)
         feedback = label(size: 11, color: full ? .white : .labelColor)
         super.init(frame: .zero)
         let buttons: [NSView]
         switch controls {
         case .skippable:
-            let common = [button("跳过休息", .skip), button(full ? "提前结束" : "完成", .finish)]
-            buttons = full ? [button("延后 1 分钟", .snooze(60))] + common : common
+            let common = [button({ L10n.skipBreak }, .skip), button({ full ? L10n.finishBreak : L10n.completeBreak }, .finish)]
+            buttons = full ? [button({ L10n.snoozeOneMinute }, .snooze(60))] + common : common
         case .enforced(let duration):
             let escape = HoldEscapeButton(duration: duration)
             escape.onComplete = { [weak self] held in self?.onAction(.escape(held)) }
             hold = escape
-            buttons = full && kind == .long ? [escape, button("锁屏起身", .lockScreen)] : [escape]
+            buttons = full && kind == .long ? [escape, button({ L10n.lockAndStand }, .lockScreen)] : [escape]
         }
         let actions = stack(buttons, axis: .horizontal, spacing: 9)
+        if full {
+            let divider = DividerView(vertical: true)
+            divider.heightAnchor.constraint(equalToConstant: 16).isActive = true
+            let picker = CapsuleActionButton()
+            picker.image = symbolImage("photo.on.rectangle.angled", size: 12)
+            picker.imagePosition = .imageLeading
+            picker.actionHandler = { [weak self, weak picker] in
+                guard let picker = picker else { return }
+                self?.showBackgroundMenu(from: picker)
+            }
+            localizers.append { picker.title = L10n.switchBackground }
+            actions.addArrangedSubview(divider)
+            actions.addArrangedSubview(picker)
+        }
         feedback.isHidden = true
         if full {
             let halo = BreathHalo(long: kind == .long, elapsed: elapsed)
             self.halo = halo
-            let guidance = label(kind == .short ? "将目光投向 6 米外远方，放松双眼"
-                                 : "起身走动一下，喝口水，让眼睛彻底休息",
-                                 size: 21, weight: .medium, color: .white)
+            let guidance = label(size: 21, weight: .medium, color: .white)
+            localizers.append { guidance.stringValue = kind == .short ? L10n.shortBreakGuidance : L10n.longBreakGuidance }
             guidance.alignment = .center
             let center = stack([halo, breath, guidance, time, clock], spacing: 10)
             let pill = glass(.hudWindow, radius: 18)
@@ -241,8 +237,8 @@ private final class BreakFace: NSView {
                 foot.bottomAnchor.constraint(equalTo: bottomAnchor, constant: 12)
             ])
         } else {
-            let title = label(kind == .short ? "远眺休息" : "长休", size: 12,
-                              weight: .medium, color: .secondaryLabelColor)
+            let title = label(size: 12, weight: .medium, color: .secondaryLabelColor)
+            localizers.append { title.stringValue = L10n.breakTitle(kind) }
             let column = stack([title, time, feedback, actions], spacing: 4)
             column.translatesAutoresizingMaskIntoConstraints = false
             addSubview(column)
@@ -251,6 +247,7 @@ private final class BreakFace: NSView {
                 column.centerYAnchor.constraint(equalTo: centerYAnchor)
             ])
         }
+        relocalize()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
@@ -259,23 +256,52 @@ private final class BreakFace: NSView {
         time.stringValue = countdown(remaining)
         clock.stringValue = timeText
         if full && kind == .long {
-            breath.stringValue = elapsed.truncatingRemainder(dividingBy: 10) < 4 ? "吸气 · 4 秒" : "呼气 · 6 秒"
+            breath.stringValue = elapsed.truncatingRemainder(dividingBy: 10) < 4 ? L10n.inhale : L10n.exhale
         }
     }
 
-    func report(_ message: String) {
-        feedback.stringValue = message
-        feedback.isHidden = false
+    func report(_ message: @escaping () -> String) {
+        feedbackText = message
+        relocalize()
     }
+
+    func relocalize() {
+        localizers.forEach { $0() }
+        hold?.relocalize()
+        feedback.stringValue = feedbackText?() ?? ""
+        feedback.isHidden = feedbackText == nil
+    }
+
+    private func showBackgroundMenu(from button: NSButton) {
+        let menu = NSMenu()
+        for (index, style) in BreakBackgroundStyle.allCases.enumerated() {
+            let item = menu.addItem(withTitle: L10n.backgroundTitle(style), action: #selector(changeBackground(_:)),
+                                    keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = style == backgroundStyle ? .on : .off
+        }
+        if allowsPicking {
+            menu.addItem(.separator())
+            menu.addItem(withTitle: L10n.wallpaperChoose, action: #selector(pickWallpaper), keyEquivalent: "").target = self
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY), in: button)
+    }
+
+    @objc private func changeBackground(_ item: NSMenuItem) {
+        onBackground(BreakBackgroundStyle.allCases[item.tag])
+    }
+
+    @objc private func pickWallpaper() { onPickWallpaper() }
 
     func stop() {
         halo?.stop()
         hold?.cancel()
     }
 
-    private func button(_ title: String, _ action: BreakAction) -> ActionButton {
-        let button = ActionButton(title) { [weak self] in self?.onAction(action) }
-        button.controlSize = .small
+    private func button(_ title: @escaping () -> String, _ action: BreakAction) -> ActionButton {
+        let button = CapsuleActionButton(title()) { [weak self] in self?.onAction(action) }
+        localizers.append { button.title = title() }
         return button
     }
 }
@@ -341,7 +367,7 @@ private final class HoldEscapeButton: NSView {
 
     init(duration: Double) {
         self.duration = duration
-        caption = label("长按 \(Int(ceil(min(duration, Double(Int32.max))))) 秒紧急退出", size: 12, weight: .medium)
+        caption = label(size: 12, weight: .medium)
         super.init(frame: .zero)
         addSubview(caption)
         caption.translatesAutoresizingMaskIntoConstraints = false
@@ -353,6 +379,11 @@ private final class HoldEscapeButton: NSView {
         ])
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
+        relocalize()
+    }
+
+    func relocalize() {
+        caption.stringValue = L10n.holdToExit(seconds: Int(ceil(min(duration, Double(Int32.max)))))
         setAccessibilityLabel(caption.stringValue)
     }
 

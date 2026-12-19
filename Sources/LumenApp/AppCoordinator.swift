@@ -2,6 +2,7 @@ import AppKit
 import LumenCore
 import LumenDisplay
 import LumenSensors
+import UniformTypeIdentifiers
 
 final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let launchAgent: LaunchAgentManager
@@ -10,6 +11,11 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let smokeClock: ManualClock?
     private let clock: SessionClock
     private let persistence: Persistence?
+    private let wallpaperStore: WallpaperStore
+    private let smokeWallpaperDirectory: URL?
+    private var localeObserver: NSObjectProtocol?
+    private var onboardingStep = 0
+    private var wallpaperPicker: NSOpenPanel?
     private let previousStats: StatsStore?
     private let engine: FocusEngine
     private let sensors: SensorHub
@@ -48,6 +54,13 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         self.clock = clock
         let disk = smoke ? nil : Persistence()
         persistence = disk
+        let temporary = smoke
+            ? FileManager.default.temporaryDirectory.appendingPathComponent("lumenrest-smoke-wallpapers-\(getpid())")
+            : nil
+        smokeWallpaperDirectory = temporary
+        let directory = temporary ?? (disk?.supportDirectory ?? Persistence.defaultSupportDirectory)
+            .appendingPathComponent("Wallpapers")
+        wallpaperStore = WallpaperStore(directory: directory)
         previousStats = disk?.loadStats(clock: clock)
         var config = disk?.loadSettings() ?? LumenSettings()
         if smoke {
@@ -63,13 +76,22 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         sensors = SensorHub(settings: config)
         display = self.dryDisplay ? nil : DisplayController()
         super.init()
+        L10n.current = config.language.resolved()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        installMainMenu()
+        rebuildMainMenu()
+        localeObserver = NotificationCenter.default.addObserver(
+            forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            if self.refreshLanguage() { self.render() }
+        }
         status.onClick = { [weak self] in self?.togglePopover() }
         capsule.onAction = { [weak self] in self?.breakAction($0) }
         overlay.onAction = { [weak self] in self?.breakAction($0) }
+        overlay.onChangeBackground = { [weak self] in self?.command(.background($0)) }
+        overlay.onPickWallpaper = { [weak self] in self?.chooseWallpaper(fromBreak: true) }
         engine.onPreBreakEnded = { [weak self] in self?.capsule.close() }
 
         if let display = display {
@@ -87,6 +109,13 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         if !smoke {
+            SingleInstanceGuard.shared.observeActivation { [weak self] in self?.showPopover() }
+            if !settings.hasCompletedOnboarding {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self = self, !self.settings.hasCompletedOnboarding else { return }
+                    self.showPopover()
+                }
+            }
             sensors.lifecycle.onEvent = { [weak self] in self?.lifecycle($0) }
             sensors.startMonitoring()
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
@@ -110,6 +139,9 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        if let localeObserver = localeObserver { NotificationCenter.default.removeObserver(localeObserver) }
+        if !smoke { SingleInstanceGuard.shared.stopObserving() }
+        cleanupSmokeWallpaper()
         if let screenObserver = screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         settingsSave?.cancel()
         persistence?.saveSettings(settings)
@@ -210,19 +242,20 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let console = console {
             let suppression: String?
             switch output?.suppressedReason {
-            case "Night Shift": suppression = "已暂避 Night Shift"
+            case "Night Shift": suppression = L10n.yieldingToNightShift
             case .some(let reason) where reason.hasPrefix("Color-sensitive app:"):
                 let name = NSWorkspace.shared.frontmostApplication?.localizedName ?? frontmostBundleID ?? ""
-                suppression = "当前前台 \(name) 已自动退避原厂色"
+                suppression = L10n.foregroundSuppression(name)
             default:
                 if let output = output, output.active, output.brightness + 0.005 < desiredColor.brightness {
-                    suppression = "暗室联动 · 实际亮度 \(Int((output.brightness * 100).rounded()))%"
+                    suppression = L10n.darkRoomBrightness(percent: Int((output.brightness * 100).rounded()))
                 } else {
                     suppression = nil
                 }
             }
             console.update(reading: reading, settings: settings, values: desiredColor, suppression: suppression,
-                           stats: combinedStats.currentDay, nightShift: nightShift, emergency: emergency)
+                           stats: combinedStats.currentDay, nightShift: nightShift, emergency: emergency,
+                           onboardingStep: onboardingStep)
         }
 
         if !sleeping && !locked {
@@ -236,7 +269,11 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if case .onBreak(let kind, let remaining, let total, let presentation, let controls) = engine.phase {
                 popover?.close()
                 overlay.update(kind: kind, remaining: remaining, total: total, presentation: presentation,
-                               controls: controls, date: clock.currentDate, calendar: clock.calendar)
+                               controls: controls, date: clock.currentDate, calendar: clock.calendar,
+                               backgroundStyle: settings.breakBackgroundStyle,
+                               wallpaperFilename: settings.customBreakImageFilename,
+                               maxPixelSize: settings.breakBackgroundStyle == .customImage ? wallpaperRenderPixels : 0,
+                               wallpaperLoader: wallpaperStore.loadCGImage)
             } else {
                 overlay.close()
             }
@@ -250,16 +287,22 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func togglePopover() {
-        if let popover = popover {
-            popover.close()
+        if let popover = popover, popover.isShown { popover.close() }
+        else { showPopover() }
+    }
+
+    private func showPopover() {
+        guard !sleeping, !locked, let button = status.button else { return }
+        if case .onBreak = engine.phase { return }
+        if let popover = popover, popover.isShown {
+            console?.view.window?.makeKeyAndOrderFront(nil)
             return
         }
-        guard let button = status.button else { return }
-        if case .onBreak = engine.phase { return }
 
         let popover = NSPopover()
         let console = PopoverViewController()
         popover.behavior = .transient
+        popover.animates = false
         popover.delegate = self
         popover.contentViewController = console
         console.onSizeChange = { [weak popover] size in
@@ -312,9 +355,9 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             else { engine.startBreakNow() }
             engine.handleSystemUnlockOrWake()
         case .snooze(let seconds):
-            guard engine.snoozeBreak(seconds: seconds) else { reportBreak("已达延后上限，请继续休息"); return }
+            guard engine.snoozeBreak(seconds: seconds) else { reportBreak { L10n.breakDeferralLimit }; return }
         case .skip:
-            guard engine.skipBreak() else { reportBreak("当前休息不可跳过"); return }
+            guard engine.skipBreak() else { reportBreak { L10n.breakCannotSkip }; return }
         case .finish:
             guard case .onBreak(_, let remaining, _, _, .skippable) = engine.phase else { return }
             // Use the engine's normal completion path for counting long-break cycles and daily totals.
@@ -331,17 +374,17 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             process.arguments = [canLock ? "-suspend" : "displaysleepnow"]
             process.terminationHandler = { [weak self] process in
                 if process.terminationStatus != 0 {
-                    DispatchQueue.main.async { self?.reportBreak("请使用系统锁屏快捷键") }
+                    DispatchQueue.main.async { self?.reportBreak { L10n.lockScreenHint } }
                 }
             }
             do { try process.run() }
-            catch { reportBreak("请使用系统锁屏快捷键") }
+            catch { reportBreak { L10n.lockScreenHint } }
             return
         }
         render()
     }
 
-    private func reportBreak(_ message: String) {
+    private func reportBreak(_ message: @escaping () -> String) {
         if capsule.isShowing { capsule.report(message) }
         else { overlay.report(message) }
     }
@@ -352,14 +395,18 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         switch command {
         case .preset(let preset):
             next.preset = preset
+            if onboardingStep == 1 && !next.hasCompletedOnboarding { onboardingStep = 2 }
         case .eyeShield(let enabled):
             next.eyeShieldConfig.isEnabled = enabled
         case .kelvin(let kelvin):
             next.eyeShieldConfig.mode = .manual(kelvin: kelvin, brightness: desiredColor.brightness)
+            if onboardingStep == 0 && !next.hasCompletedOnboarding { onboardingStep = 1 }
         case .brightness(let brightness):
             next.eyeShieldConfig.mode = .manual(kelvin: desiredColor.kelvin, brightness: brightness)
+            if onboardingStep == 0 && !next.hasCompletedOnboarding { onboardingStep = 1 }
         case .scene(let kelvin, let brightness):
             next.eyeShieldConfig.mode = .manual(kelvin: kelvin, brightness: brightness)
+            if onboardingStep == 0 && !next.hasCompletedOnboarding { onboardingStep = 1 }
         case .schedule(let index):
             next.applyEyeShieldScheduleKind(index, fallbackManual: (desiredColor.kelvin, desiredColor.brightness))
         case .enforcement(let mode):
@@ -368,6 +415,17 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             next.arbiterConfig.fullscreenPolicy = policy
         case .statusBar(let mode):
             next.statusBarMode = mode
+        case .language(let language):
+            next.language = language
+        case .background(let style):
+            next.breakBackgroundStyle = style
+        case .onboardingStep(let step):
+            onboardingStep = min(2, max(0, step))
+        case .completeOnboarding:
+            next.hasCompletedOnboarding = true
+        case .revisitOnboarding:
+            onboardingStep = 0
+            next.hasCompletedOnboarding = false
         case .openPreferences:
             popover?.animates = false
             popover?.close()
@@ -377,7 +435,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if display?.nightShiftMonitor.setNightShiftEnabled(false) == true {
                 next.yieldToNightShift = false
             } else {
-                console?.report("无法关闭 Night Shift，可选择暂避")
+                console?.report { L10n.nightShiftDisableFailed }
             }
         case .yield:
             next.yieldToNightShift = true
@@ -385,6 +443,10 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             emergency = false
             display?.resumeAfterEmergencyReset()
         case .breakNow:
+            if !next.hasCompletedOnboarding && onboardingStep == 2 {
+                next.hasCompletedOnboarding = true
+                applySettings(next)
+            }
             breakAction(.start)
             return
         case .pause:
@@ -405,11 +467,12 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 try launchAgent.setEnabled(next.launchAtLogin)
                 preferencesWindowController?.reportStartup(nil)
             } catch {
-                preferencesWindowController?.reportStartup(error.localizedDescription)
+                preferencesWindowController?.reportStartup(error)
             }
             updated.launchAtLogin = launchAgent.isEnabled
         }
         settings = updated
+        refreshLanguage(force: updated.language != previous.language)
         if updated.preset != previous.preset { engine.setPreset(updated.preset) }
         engine.blinkConfig = updated.blinkConfig
         if !updated.blinkConfig.enabled { blink.close(animated: false) }
@@ -429,19 +492,44 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         if settings != previous {
             settingsSave?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                self.persistence?.saveSettings(self.settings)
+            if updated.customBreakImageFilename != previous.customBreakImageFilename {
+                persistence?.saveSettings(updated)
+                persistence?.flush()
+                if updated.customBreakImageFilename == nil {
+                    wallpaperStore.removeImage(filename: previous.customBreakImageFilename)
+                }
+            } else {
+                scheduleSettingsSave()
             }
-            settingsSave = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300), execute: work)
         }
         refreshPreferences()
         render()
     }
 
-    private func installMainMenu() {
-        guard NSApp.mainMenu == nil else { return }
+    private func scheduleSettingsSave() {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.persistence?.saveSettings(self.settings)
+        }
+        settingsSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300), execute: work)
+    }
+
+    @discardableResult
+    private func refreshLanguage(force: Bool = false) -> Bool {
+        let resolved = settings.language.resolved()
+        guard force || L10n.current != resolved else { return false }
+        L10n.current = resolved
+        rebuildMainMenu()
+        console?.relocalize()
+        preferencesWindowController?.relocalize()
+        capsule.relocalize()
+        blink.relocalize()
+        overlay.relocalize()
+        return true
+    }
+
+    private func rebuildMainMenu() {
         let menu = NSMenu()
         func add(_ title: String, _ items: [(String, Selector, String)]) -> NSMenu {
             let root = NSMenuItem(title: title, action: nil, keyEquivalent: "")
@@ -453,14 +541,20 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             menu.addItem(root)
             return submenu
         }
-        _ = add("LumenRest", [("退出 LumenRest", #selector(NSApplication.terminate(_:)), "q")])
-        _ = add("编辑", [
-            ("撤销", Selector(("undo:")), "z"), ("重做", Selector(("redo:")), "Z"),
-            ("剪切", #selector(NSText.cut(_:)), "x"), ("复制", #selector(NSText.copy(_:)), "c"),
-            ("粘贴", #selector(NSText.paste(_:)), "v"), ("全选", #selector(NSText.selectAll(_:)), "a")
+        _ = add(L10n.appName, [(L10n.quit, #selector(NSApplication.terminate(_:)), "q")])
+        _ = add(L10n.edit, [
+            (L10n.undo, Selector(("undo:")), "z"), (L10n.redo, Selector(("redo:")), "Z"),
+            (L10n.cut, #selector(NSText.cut(_:)), "x"), (L10n.copy, #selector(NSText.copy(_:)), "c"),
+            (L10n.paste, #selector(NSText.paste(_:)), "v"), (L10n.selectAll, #selector(NSText.selectAll(_:)), "a")
         ])
-        NSApp.windowsMenu = add("窗口", [("关闭", #selector(NSWindow.performClose(_:)), "w")])
+        let windows = add(L10n.window, [
+            (L10n.closeWindow, #selector(NSWindow.performClose(_:)), "w"),
+            (L10n.minimizeWindow, #selector(NSWindow.performMiniaturize(_:)), "m"),
+            (L10n.zoomWindow, #selector(NSWindow.performZoom(_:)), ""),
+            (L10n.bringAllToFront, #selector(NSApplication.arrangeInFront(_:)), "")
+        ])
         NSApp.mainMenu = menu
+        NSApp.windowsMenu = windows
     }
 
     private func configureEmergencyReset() {
@@ -480,8 +574,15 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func openPreferences() {
         if preferencesWindowController == nil {
-            let controller = PreferencesWindowController(dryDisplay: dryDisplay, configDirectory: persistence?.calibrationsURL.deletingLastPathComponent())
+            let controller = PreferencesWindowController(dryDisplay: dryDisplay, configDirectory: persistence?.supportDirectory,
+                                                         wallpaperStore: wallpaperStore)
             controller.onChange = { [weak self] in self?.applySettings($0, calibrations: $1) }
+            controller.onPickWallpaper = { [weak self] in self?.chooseWallpaper(fromBreak: false) }
+            controller.onRemoveWallpaper = { [weak self] in self?.removeWallpaper() }
+            controller.onRevisitOnboarding = { [weak self] in
+                self?.command(.revisitOnboarding)
+                self?.showPopover()
+            }
             controller.onClose = { [weak self] in self?.preferencesWindowController = nil }
             preferencesWindowController = controller
         }
@@ -493,6 +594,67 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func refreshPreferences() {
         preferencesWindowController?.update(settings, calibrations: display?.calibrations ?? [:],
                                             manualColor: desiredColor)
+    }
+
+    private var maxScreenPixels: Int {
+        NSScreen.screens.map { screen in
+            Int(ceil(max(screen.frame.width, screen.frame.height) * screen.backingScaleFactor))
+        }.max() ?? 1920
+    }
+
+    private var wallpaperRenderPixels: Int {
+        // Core Animation can make its own upload copy of the decoded image.
+        min(maxScreenPixels, 1280)
+    }
+
+    private func importWallpaper(_ url: URL) throws {
+        let filename = try wallpaperStore.importImage(from: url, screenMaxPixelDimension: wallpaperRenderPixels)
+        var next = settings
+        next.customBreakImageFilename = filename
+        next.breakBackgroundStyle = .customImage
+        applySettings(next)
+    }
+
+    private func removeWallpaper() {
+        var next = settings
+        next.customBreakImageFilename = nil
+        if next.breakBackgroundStyle == .customImage { next.breakBackgroundStyle = .dynamicSky }
+        preferencesWindowController?.reportWallpaper(nil)
+        applySettings(next)
+    }
+
+    private func chooseWallpaper(fromBreak: Bool) {
+        guard wallpaperPicker == nil else { return }
+        if fromBreak {
+            guard case .onBreak(_, _, _, _, .skippable) = engine.phase else { return }
+        }
+        let panel = NSOpenPanel()
+        panel.title = L10n.wallpaperPickerTitle
+        panel.allowedContentTypes = [.image]
+        panel.canChooseDirectories = false
+        // The chooser must appear above any screen-saver-level break panels.
+        if fromBreak { panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1) }
+        wallpaperPicker = panel
+        let completion: (NSApplication.ModalResponse) -> Void = { [weak self, weak panel] response in
+            guard let self = self, let panel = panel else { return }
+            self.wallpaperPicker = nil
+            if response == .OK, let url = panel.url {
+                do {
+                    try self.importWallpaper(url)
+                    self.preferencesWindowController?.reportWallpaper(nil)
+                } catch {
+                    if fromBreak { self.overlay.report { L10n.wallpaperImportFailed(error.localizedDescription) } }
+                    else { self.preferencesWindowController?.reportWallpaper(error) }
+                }
+            }
+            if fromBreak { self.overlay.restoreKeyboardFocus() }
+        }
+        if !fromBreak, let window = preferencesWindowController?.window {
+            panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin(completionHandler: completion)
+        }
     }
 
     var preferencesCount: Int { preferencesWindowController == nil ? 0 : 1 }
@@ -518,6 +680,23 @@ final class AppCoordinator: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         self.snapshot = snapshot
         engine.tick(idleSeconds: 0, sensorSnapshot: snapshot)
         render()
+    }
+
+    var smokeLanguage: AppLanguage { settings.language }
+    var smokeStatusToolTip: String? { status.button?.toolTip }
+    var smokeExpectedStatusToolTip: String { L10n.statusToolTip(StatusReading(engine: engine)) }
+    var smokeOnboarding: (completed: Bool, visible: Bool, step: Int?) {
+        (settings.hasCompletedOnboarding, console?.onboardingVisible == true, console?.onboardingStep)
+    }
+    var smokeOverlayPanelIDs: Set<ObjectIdentifier> { overlay.panelIDs }
+    var smokeDisplayedBackground: BreakBackgroundStyle? { overlay.displayedBackground }
+    func smokeSetOnboarding(completed: Bool) { command(completed ? .completeOnboarding : .revisitOnboarding) }
+    func smokeAdvanceOnboarding() { console?.advanceOnboarding() }
+    func smokeSkipOnboarding() { console?.skipOnboarding() }
+    func smokeSetBackground(_ style: BreakBackgroundStyle) { command(.background(style)) }
+    func smokeImportWallpaper(url: URL) throws { try importWallpaper(url) }
+    func cleanupSmokeWallpaper() {
+        if let directory = smokeWallpaperDirectory { try? FileManager.default.removeItem(at: directory) }
     }
 
     func smokeSetEnforced() { command(.enforcement(.defaultEnforced)) }
