@@ -116,14 +116,20 @@ final class UISmoke {
         app.smokeAdvance(1)
         let remaining = app.smokeFocusSeconds
         let counts = app.sensorWhitelistCounts
-        for index in 0..<4 {
+        for index in L10n.preferencesSections.indices {
             preferences.selectTab(at: index)
             expect(preferences.selectedTabIndex == index, "Preferences tab \(index) did not select")
-            if index == 0 { preferences.submitIdleAndPreBreak(t1Minutes: 4, preBreakSeconds: 7) }
+            if index == 0 {
+                preferences.submitIdleAndPreBreak(t1Minutes: 4, preBreakSeconds: 6)
+                checkAdjustment(preferences, title: L10n.preBreakSeconds, type: NSStepper.self,
+                                draft: "19", raw: 7, expected: "7")
+            }
+            if index == 1 { checkColorPreferences(preferences) }
             if index == 2 {
                 preferences.submitBundleID("com.lumenrest.ui-smoke.fullscreen")
                 preferences.submitBundleID("com.lumenrest.ui-smoke.color", color: true)
             }
+            if index == 4 { checkAboutPreferences(preferences) }
             for issue in preferences.smokeLayoutIssues() { fail("Preferences tab \(index): \(issue)") }
         }
         expect(app.sensorWhitelistCounts.fullscreen == counts.fullscreen + 1 &&
@@ -131,6 +137,7 @@ final class UISmoke {
         expect(app.engineSettings.idle.shortIdleThresholdSeconds == 240 &&
                app.engineSettings.preBreak == 7, "Preferences did not hot-update engine timing")
         expect(app.smokeFocusSeconds == remaining && remaining < 6, "Editing Preferences reset the focus timer")
+        preferences.selectTab(at: 3)
         let originalLanguage = app.smokeLanguage
         preferences.smokeSelectLanguage(.en)
         expect(preferences.window?.title == "LumenRest Settings", "Preferences title did not switch to English")
@@ -160,16 +167,195 @@ final class UISmoke {
         preferences.submitLaunchAtLogin(false)
         expect(!preferences.launchAtLogin, "Dry-run login startup did not disable")
         app.smokeRestoreTiming()
-        measure("preferences")
+        preferences.selectTab(at: 1)
+        selectSchedule(3, in: preferences)
+        app.solarLocation.smokeAuthorization(.authorizedAlways)
+        app.solarLocation.smokeCoordinate(latitude: 22.32, longitude: 114.17)
+        measure("preferences solar ready")
         preferences.close()
         expect(app.preferencesCount == 0, "Preferences window count did not return to 0")
         later(0.35) {
             self.expect(releasedController == nil && releasedWindow == nil, "Preferences window or controller remained retained")
-            self.measure("preferences released")
+            self.expect(self.app.solarLocation.enabled, "Closing Preferences stopped the active solar schedule")
+            self.measure("preferences released with solar enabled")
             self.expect((self.samples.last ?? .infinity) < 30, "Released Preferences exceeded 30 MB")
             self.app.smokeAdvance(2)
             self.later(0.35) { self.checkBlink() }
         }
+    }
+
+    private func checkAdjustment<Adjustment: NSControl>(
+        _ preferences: PreferencesWindowController, title: String, type: Adjustment.Type,
+        draft: String, raw: Double, expected: String
+    ) {
+        guard let field = preferences.smokeTabSubviews.compactMap({ $0 as? NSTextField })
+            .first(where: { $0.accessibilityLabel() == title }),
+              let adjustment = preferences.smokeAdjustment(for: field) as? Adjustment,
+              let window = preferences.window else {
+            fail("Missing numeric field or adjustment for \(title)")
+            return
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        field.scrollToVisible(field.bounds)
+        expect(window.makeFirstResponder(field), "\(title) did not accept focus")
+        let editor = field.currentEditor()
+        expect(editor != nil, "\(title) did not start editing")
+        editor?.string = draft
+        adjustment.doubleValue = raw
+        expect(adjustment.sendAction(adjustment.action, to: adjustment.target), "\(title) did not send its adjustment action")
+        expect(field.currentEditor() == nil, "\(title) kept its stale editor after the adjustment")
+        window.makeFirstResponder(nil)
+        expect(field.stringValue == expected && adjustment.doubleValue == Double(expected),
+               "\(title) did not show the committed adjustment \(expected) after losing focus")
+    }
+
+    private func checkColorPreferences(_ preferences: PreferencesWindowController) {
+        let views = preferences.smokeTabSubviews
+        guard let label = preferences.smokeSolarLabel,
+              let switchControl = views.compactMap({ $0 as? NSSwitch }).first(where: { $0.accessibilityLabel() == L10n.enableEyeShield }) else {
+            fail("Missing Eye Shield switch or solar status label")
+            return
+        }
+
+        selectSchedule(2, in: preferences)
+        checkAdjustment(preferences, title: L10n.manualBrightness, type: NSSlider.self,
+                        draft: "89", raw: 72.348912, expected: "72")
+        if case let .manual(_, brightness) = app.smokeSettings.eyeShieldConfig.mode {
+            expect(brightness == 0.72, "Manual brightness did not persist at whole-percent precision")
+        } else { fail("Brightness slider did not keep manual mode") }
+        checkAdjustment(preferences, title: L10n.darkRoomMaxReduction, type: NSSlider.self,
+                        draft: "58", raw: 31.778691, expected: "32")
+        expect(app.smokeSettings.eyeShieldConfig.darkRoomMaxBrightnessReduction == 0.32,
+               "Dark room reduction did not persist at whole-percent precision")
+        checkAdjustment(preferences, title: L10n.displayBrightnessScale, type: NSSlider.self,
+                        draft: "1.48", raw: 1.234891, expected: "1.23")
+        expect(app.smokeDisplayScale == 1.23, "Display scale did not persist at hundredth precision")
+
+        selectSchedule(3, in: preferences)
+        preferences.smokeScrollView?.contentView.scroll(to: .zero)
+        expect(app.smokeSettings.useSolarSchedule == true && app.solarLocation.enabled,
+               "Selecting Sunrise & Sunset did not enable solar scheduling")
+        expect(!label.isHiddenOrHasHiddenAncestor && label.stringValue == L10n.solarAuthorizing,
+               "Solar schedule did not show its waiting message")
+        checkVisibleLayout(label, in: preferences, description: "Solar status")
+        measure("preferences solar enabled")
+        for issue in preferences.smokeLayoutIssues() { fail("Solar preferences: \(issue)") }
+        let fallback = app.smokeSettings.timedSchedule.mode
+        app.solarLocation.smokeAuthorization(.denied)
+        expect(label.stringValue == L10n.solarDenied && app.smokeEffectiveMode == fallback,
+               "Location denial did not immediately show the denied message and restore the fixed schedule")
+        checkVisibleLayout(label, in: preferences, description: "Solar permission notice")
+        app.solarLocation.smokeAuthorization(.authorizedAlways)
+        expect(label.stringValue == L10n.solarAuthorizing, "Authorization recovery did not return to waiting for location")
+        app.solarLocation.smokeCoordinate(latitude: 90, longitude: 0)
+        expect(label.stringValue == L10n.solarUnavailable && app.smokeEffectiveMode == fallback,
+               "Polar coordinates did not show the unavailable message and use the fixed schedule")
+
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let hongKong = TimeZone(secondsFromGMT: 8 * 3600)!
+        app.smokeChangeTimeZone(utc)
+        app.solarLocation.smokeCoordinate(latitude: 22.32, longitude: 114.17)
+        let utcLabel = label.stringValue
+        let utcMode = app.smokeEffectiveMode
+        expect(utcMode != fallback && utcLabel != L10n.solarUnavailable, "Location recovery did not refresh the model and notice")
+        app.smokeChangeTimeZone(hongKong)
+        expect(label.stringValue != utcLabel && app.smokeEffectiveMode != utcMode,
+               "Time-zone notification did not refresh both the solar label and effective color schedule")
+        app.smokeChangeTimeZone(.current)
+        app.solarLocation.smokeAuthorization(.restricted)
+        expect(label.stringValue == L10n.solarDenied && app.smokeEffectiveMode == fallback,
+               "Revoking authorization did not clear the previously ready solar schedule")
+
+        switchControl.state = .off
+        _ = switchControl.sendAction(switchControl.action, to: switchControl.target)
+        expect(label.stringValue == L10n.solarDisabled && !app.solarLocation.enabled,
+               "Disabling Eye Shield did not stop location updates")
+        switchControl.state = .on
+        _ = switchControl.sendAction(switchControl.action, to: switchControl.target)
+        for nonSolarMode in [app.smokeSettings.wakeUpAnchorSchedule.mode, .manual(kelvin: 5300, brightness: 0.85)] {
+            var stale = app.smokeSettings
+            stale.eyeShieldConfig.mode = nonSolarMode
+            app.applySettings(stale)
+            expect(!app.solarLocation.enabled && label.isHidden && app.smokeEffectiveMode == nonSolarMode,
+                   "Stale solar flag tracked location or showed a solar notice in a non-scheduled mode")
+        }
+        selectSchedule(1, in: preferences)
+        checkTimePicker(preferences, views: views)
+        print("[ui-smoke] Preferences numeric editors, solar states, and time picker checked")
+    }
+
+    private func selectSchedule(_ index: Int, in preferences: PreferencesWindowController) {
+        guard let mode = preferences.smokeTabSubviews.compactMap({ $0 as? NSPopUpButton })
+            .first(where: { $0.accessibilityLabel() == L10n.currentMode }) else {
+            fail("Missing schedule menu")
+            return
+        }
+        mode.selectItem(at: index)
+        expect(mode.sendAction(mode.action, to: mode.target) && mode.indexOfSelectedItem == index,
+               "Schedule mode \(index) did not select")
+    }
+
+    private func checkTimePicker(_ preferences: PreferencesWindowController, views: [NSView]) {
+        guard let picker = views.compactMap({ $0 as? NSDatePicker }).first(where: { $0.accessibilityLabel() == L10n.wakeTime }),
+              let scroll = picker.enclosingScrollView, let window = preferences.window,
+              let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -80, wheel2: 0, wheel3: 0),
+              let event = NSEvent(cgEvent: wheel) else {
+            fail("Missing time picker, enclosing scroll view or scroll event")
+            return
+        }
+        preferences.window?.contentView?.layoutSubtreeIfNeeded()
+        picker.scrollToVisible(picker.bounds)
+        let origin = scroll.contentView.bounds.origin
+        let date = picker.dateValue
+        let storedMinute = app.smokeSettings.wakeUpAnchorSchedule.wakeUpMinute
+        picker.scrollWheel(with: event)
+        expect(scroll.contentView.bounds.origin != origin, "Wheel over the time picker did not scroll the outer page")
+        expect(picker.dateValue == date && app.smokeSettings.wakeUpAnchorSchedule.wakeUpMinute == storedMinute,
+               "Wheel over the time picker changed the configured time")
+
+        expect(picker.datePickerStyle == .textFieldAndStepper, "Time picker has no native stepper")
+        let up = String(UnicodeScalar(NSUpArrowFunctionKey)!)
+        if let arrow = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .numericPad,
+                                        timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                        characters: up, charactersIgnoringModifiers: up, isARepeat: false, keyCode: 126) {
+            expect(window.makeFirstResponder(picker), "Time picker did not accept keyboard focus")
+            window.sendEvent(arrow)
+            expect(app.smokeSettings.wakeUpAnchorSchedule.wakeUpMinute != storedMinute,
+                   "The native time picker did not commit an arrow-key adjustment")
+            window.makeFirstResponder(nil)
+        } else { fail("Could not construct an arrow-key event") }
+
+        picker.dateValue = Date(timeIntervalSince1970: -1)
+        expect(picker.sendAction(picker.action, to: picker.target), "Time picker could not submit a new value")
+        expect(app.smokeSettings.wakeUpAnchorSchedule.wakeUpMinute == 1439,
+               "Submitting a time just before midnight did not persist 23:59")
+        picker.dateValue = picker.dateValue.addingTimeInterval(60)
+        _ = picker.sendAction(picker.action, to: picker.target)
+        expect(app.smokeSettings.wakeUpAnchorSchedule.wakeUpMinute == 0,
+               "Submitting a time past 23:59 did not persist midnight")
+    }
+
+    private func checkAboutPreferences(_ preferences: PreferencesWindowController) {
+        let views = preferences.smokeTabSubviews
+        let labels = views.compactMap { ($0 as? NSTextField)?.stringValue }
+        let buttons = views.compactMap { $0 as? NSButton }
+        expect(labels.contains("LumenRest") && labels.contains("xzq123@gmail.com"), "About is missing its app name or feedback address")
+        for title in ["carlxu.cn", L10n.tr("打开邮件", "Open Mail")] {
+            guard let button = buttons.first(where: { $0.title == title }), button.isEnabled else {
+                fail("About is missing its \(title) button")
+                continue
+            }
+            checkVisibleLayout(button, in: preferences, description: "About \(title)")
+        }
+        print("[ui-smoke] Preferences About and feedback checked")
+    }
+
+    private func checkVisibleLayout(_ view: NSView, in preferences: PreferencesWindowController, description: String) {
+        preferences.window?.contentView?.layoutSubtreeIfNeeded()
+        guard let scroll = view.enclosingScrollView else { fail("\(description) is outside the scroll view"); return }
+        let frame = view.convert(view.bounds, to: scroll.contentView)
+        expect(!view.isHiddenOrHasHiddenAncestor && !frame.isEmpty && scroll.contentView.bounds.contains(frame),
+               "\(description) does not fit in the visible viewport")
     }
 
     private func checkBlink() {
@@ -190,7 +376,13 @@ final class UISmoke {
         do {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("lumenrest-4k-\(UUID().uuidString).png")
             fixture = url
-            try makeWallpaper(at: url)
+            let generator = Process()
+            guard let executable = Bundle.main.executableURL else { throw CocoaError(.executableNotLoadable) }
+            generator.executableURL = executable
+            generator.arguments = ["--ui-smoke-generate-wallpaper", url.path]
+            try generator.run()
+            generator.waitUntilExit()
+            guard generator.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
             try app.smokeImportWallpaper(url: url)
             measure("4K wallpaper imported")
         } catch {
@@ -270,8 +462,8 @@ final class UISmoke {
         }
     }
 
-    private func makeWallpaper(at url: URL) throws {
-        // Use a 1-bit indexed sRGB PNG to keep 4K color fixture generation within the process peak budget.
+    static func makeWallpaper(at url: URL) throws {
+        // Use a 1-bit indexed sRGB PNG for repeatable 4K import coverage.
         try autoreleasepool {
             let width = 3840
             let height = 2160

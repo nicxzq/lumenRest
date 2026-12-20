@@ -137,6 +137,13 @@ private final class SidebarRowView: NSView {
     }
 }
 
+private final class ScheduleTimePicker: NSDatePicker {
+    override func scrollWheel(with event: NSEvent) {
+        if let scroll = enclosingScrollView { scroll.scrollWheel(with: event) }
+        else { super.scrollWheel(with: event) }
+    }
+}
+
 final class PreferencesWindowController: NSWindowController, NSWindowDelegate, NSTabViewDelegate {
     var onChange: (LumenSettings, [UUID: DisplayCalibrationOffset]?) -> Void = { _, _ in }
     var onClose: () -> Void = {}
@@ -144,7 +151,12 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     var onRemoveWallpaper: () -> Void = {}
     var onRevisitOnboarding: () -> Void = {}
     private let wallpaperStore: WallpaperStore
+    private let clock: LumenClock
+    private let solarLocation: SolarLocation
+    private let smoke: Bool
     private let sidebar = glass(.sidebar)
+    private var numericControls: [ObjectIdentifier: NSControl] = [:]
+    private weak var solarStatus: NSTextField?
     private var sidebarRows: [SidebarRowView] = []
     private var localizers: [(PreferencesWindowController) -> Void] = []
     private var startupError: Error?
@@ -176,10 +188,14 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         let name: String
     }
 
-    init(dryDisplay: Bool, configDirectory: URL?, wallpaperStore: WallpaperStore) {
+    init(dryDisplay: Bool, configDirectory: URL?, wallpaperStore: WallpaperStore,
+         clock: LumenClock, solarLocation: SolarLocation, smoke: Bool) {
         self.wallpaperStore = wallpaperStore
         self.dryDisplay = dryDisplay
         self.configDirectory = configDirectory
+        self.clock = clock
+        self.solarLocation = solarLocation
+        self.smoke = smoke
         let visible = primaryScreen?.visibleFrame.size ?? NSSize(width: 680, height: 562)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: min(680, visible.width),
                                                   height: min(520, max(1, visible.height - 42))),
@@ -199,8 +215,8 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         tabs.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         let navigation = column([])
         navigation.spacing = 4
-        let icons = ["timer", "sun.max.fill", "app.badge.checkmark", "gearshape.fill"]
-        let colors: [NSColor] = [.systemIndigo, .systemOrange, .systemPurple, .systemGray]
+        let icons = ["timer", "sun.max.fill", "app.badge.checkmark", "gearshape.fill", "info.circle"]
+        let colors: [NSColor] = [.systemIndigo, .systemOrange, .systemPurple, .systemGray, .systemTeal]
         for index in icons.indices {
             tabs.addTabViewItem(NSTabViewItem(identifier: index))
             let row = SidebarRowView(symbol: icons[index], color: colors[index]) { [weak self] in
@@ -295,7 +311,24 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         case 0: views = rhythmTab()
         case 1: views = colorTab()
         case 2: views = whitelistTab()
-        default: views = generalTab()
+        case 3: views = generalTab()
+        default:
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+            let website = localizedButton({ "carlxu.cn" }) {
+                NSWorkspace.shared.open(URL(string: "https://carlxu.cn")!)
+            }
+            let feedback = localizedButton({ L10n.tr("打开邮件", "Open Mail") }) {
+                NSWorkspace.shared.open(URL(string: "mailto:xzq123@gmail.com")!)
+            }
+            views = [
+                heading("LumenRest"),
+                detail(L10n.versionLabel(version: version ?? L10n.developmentVersion, build: build)),
+                website,
+                heading(L10n.tr("反馈", "Feedback")),
+                detail("xzq123@gmail.com"),
+                feedback
+            ]
         }
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -339,6 +372,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     private func refresh() {
         if loadedTabs.contains(1) { refreshDisplays() }
         refreshers.forEach { $0(self) }
+        refreshSolarStatus()
         fullscreenList?.update(settings.excludedFullscreenBundleIDs)
         colorList?.update(settings.excludedColorBundleIDs)
         updateDividers()
@@ -417,6 +451,9 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         control.setAccessibilityLabel(title())
         caption.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         control.setContentHuggingPriority(.required, for: .horizontal)
+        if let adjustment = numericControls[ObjectIdentifier(control)] {
+            return stack([caption, flexibleSpacer(), adjustment, control], axis: .horizontal)
+        }
         return stack([caption, flexibleSpacer(), control], axis: .horizontal)
     }
 
@@ -459,7 +496,11 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         let menu = NSPopUpButton()
         menu.addItems(withTitles: items())
         menu.controlSize = .small
-        localizers.append { _ in replaceTitles(menu, with: items()) }
+        menu.setAccessibilityLabel(title())
+        localizers.append { _ in
+            replaceTitles(menu, with: items())
+            menu.setAccessibilityLabel(title())
+        }
         bind(menu) { owner, _ in set(owner, menu.indexOfSelectedItem) }
         refreshers.append { owner in menu.selectItem(at: get(owner)) }
         return row(title(), menu)
@@ -487,21 +528,65 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     private func numberField(_ title: @autoclosure @escaping () -> String, _ bounds: ClosedRange<Double>, integral: Bool = false,
+                             sliderStep: Double? = nil,
                              get: @escaping (PreferencesWindowController) -> Double,
                              set: @escaping (PreferencesWindowController, Double) -> Void) -> NSTextField {
-        field(title(), value: { String(format: "%.8g", get($0)) }) { owner, input in
+        let inputField = field(title(), value: { String(format: "%.8g", get($0)) }) { owner, input in
             guard let value = Double(input), bounds.contains(value),
                   !integral || value.rounded() == value else { return false }
             // Identical formatted values preserve full precision in older settings.
             if value != Double(String(format: "%.8g", get(owner))) { set(owner, value) }
             return true
         }
+        let span = bounds.upperBound - bounds.lowerBound
+        let increment: Double = integral ? (span >= 1000 ? 50 : 1) : (span <= 2 ? 0.01 : 1)
+        let adjustment: NSControl
+        if sliderStep != nil || (integral && span >= 1000 && bounds.lowerBound < 0) ||
+            (integral && bounds.lowerBound == Double(EyeShieldConstants.minKelvin)) {
+            let slider = NSSlider(value: bounds.lowerBound, minValue: bounds.lowerBound,
+                                  maxValue: bounds.upperBound, target: nil, action: nil)
+            slider.isContinuous = false
+            slider.widthAnchor.constraint(equalToConstant: 88).isActive = true
+            adjustment = slider
+        } else {
+            let stepper = NSStepper()
+            stepper.minValue = bounds.lowerBound
+            stepper.maxValue = bounds.upperBound
+            stepper.increment = increment
+            stepper.valueWraps = false
+            adjustment = stepper
+        }
+        adjustment.setAccessibilityLabel(title())
+        localizers.append { _ in adjustment.setAccessibilityLabel(title()) }
+        bind(adjustment) { owner, sender in
+            let raw = sender.doubleValue
+            let value: Double
+            if let step = sliderStep {
+                let stepsPerUnit = 1 / step
+                value = (raw * stepsPerUnit).rounded() / stepsPerUnit
+            } else {
+                value = integral ? raw.rounded() : raw
+            }
+            // Discard the old draft before the adjustment is applied. Refresh
+            // writes the committed value back into the now-idle text field.
+            if inputField.currentEditor() != nil { inputField.abortEditing() }
+            set(owner, min(bounds.upperBound, max(bounds.lowerBound, value)))
+            sender.doubleValue = get(owner)
+        }
+        refreshers.append { owner in
+            adjustment.doubleValue = get(owner)
+            adjustment.isEnabled = inputField.isEnabled
+        }
+        numericControls[ObjectIdentifier(inputField)] = adjustment
+        return inputField
     }
 
     private func number(_ title: @autoclosure @escaping () -> String, _ key: WritableKeyPath<LumenSettings, Double>,
                         _ bounds: ClosedRange<Double>, unit: Double = 1) -> NSView {
-        row(title(), numberField(title(), bounds, get: { $0.settings[keyPath: key] / unit },
-                               set: { owner, value in owner.edit { $0[keyPath: key] = value * unit } }))
+        let percentage = unit == 0.01
+        return row(title(), numberField(title(), bounds, sliderStep: percentage ? 1 : nil,
+                                        get: { percentage ? $0.settings[keyPath: key] * 100 : $0.settings[keyPath: key] / unit },
+                                        set: { owner, value in owner.edit { $0[keyPath: key] = percentage ? value / 100 : value * unit } }))
     }
 
     private func integer(_ title: @autoclosure @escaping () -> String, _ key: WritableKeyPath<LumenSettings, Int>,
@@ -512,16 +597,42 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     private func time(_ title: @autoclosure @escaping () -> String, _ key: WritableKeyPath<LumenSettings, Int>) -> NSView {
-        row(title(), field(title(), value: { owner in
-            let minutes = owner.settings[keyPath: key]
-            return String(format: "%02d:%02d", minutes / 60, minutes % 60)
-        }, commit: { owner, input in
-            let parts = input.split(separator: ":", omittingEmptySubsequences: false)
-            guard parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]),
-                  (0...23).contains(hour), (0...59).contains(minute) else { return false }
+        let picker = ScheduleTimePicker()
+        picker.datePickerStyle = .textFieldAndStepper
+        picker.datePickerElements = .hourMinute
+        picker.setAccessibilityLabel(title())
+        localizers.append { _ in picker.setAccessibilityLabel(title()) }
+        let reference = Date(timeIntervalSince1970: 0)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        picker.calendar = calendar
+        picker.timeZone = calendar.timeZone
+        bind(picker) { owner, _ in
+            let time = calendar.dateComponents([.hour, .minute], from: picker.dateValue)
+            guard let hour = time.hour, let minute = time.minute else { return }
             owner.edit { $0[keyPath: key] = hour * 60 + minute }
-            return true
-        }))
+        }
+        refreshers.append { owner in
+            let minutes = owner.settings[keyPath: key]
+            let value = reference.addingTimeInterval(Double(minutes) * 60)
+            if picker.currentEditor() == nil && picker.dateValue != value { picker.dateValue = value }
+        }
+        return row(title(), picker)
+    }
+
+    func refreshSolarStatus() {
+        guard let label = solarStatus else { return }
+        label.isHidden = !SolarLocation.usesSolarSchedule(settings)
+        guard !label.isHidden else { return }
+        let message: String
+        switch settings.eyeShieldConfig.isEnabled ? solarLocation.status(at: clock.currentDate, calendar: clock.calendar) : .disabled {
+        case .disabled: message = L10n.solarDisabled
+        case .authorizing: message = L10n.solarAuthorizing
+        case .denied: message = L10n.solarDenied
+        case .unavailable: message = L10n.solarUnavailable
+        case let .ready(sunrise, sunset): message = L10n.solarTimes(sunrise: sunrise, sunset: sunset)
+        }
+        if label.stringValue != message { label.stringValue = message }
     }
 
     private func rhythmTab() -> [NSView] {
@@ -582,7 +693,11 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
             if case .enforced(let seconds) = owner.settings.arbiterConfig.enforcementMode { return seconds }
             return 5
         }, set: { owner, value in owner.edit { $0.arbiterConfig.enforcementMode = .enforced(escapeHoldSeconds: value) } })
-        refreshers.append { escapeField.isEnabled = $0.settings.arbiterConfig.enforcementMode != .skippable }
+        refreshers.append { owner in
+            let enabled = owner.settings.arbiterConfig.enforcementMode != .skippable
+            escapeField.isEnabled = enabled
+            owner.numericControls[ObjectIdentifier(escapeField)]?.isEnabled = enabled
+        }
         let policies: [FullscreenPolicy] = [.overlayThrough, .cornerHUDForExcluded, .deferForExcluded]
         return [heading(L10n.rhythm), preset, custom, row(L10n.preBreakSeconds, preBreak),
                 heading(L10n.blinkPrompts), toggle(L10n.enableBlinkPrompts, \.blinkConfig.enabled),
@@ -620,17 +735,19 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         let kelvin = EyeShieldConstants.minKelvin...EyeShieldConstants.maxKelvin
         let brightness = (EyeShieldConstants.minBrightness * 100)...(EyeShieldConstants.maxBrightness * 100)
         let manualNote = detail(L10n.manualScheduleNote)
+        let solarNote = detail("")
+        solarStatus = solarNote
         let manualKelvin = numberField(L10n.manualKelvin, Double(kelvin.lowerBound)...Double(kelvin.upperBound), integral: true, get: { owner in
             if case .manual(let value, _) = owner.settings.eyeShieldConfig.mode { return Double(value) }
             return Double(owner.manualColor.kelvin)
         }, set: { owner, value in
             owner.edit { $0.eyeShieldConfig.mode = .manual(kelvin: Int(value), brightness: owner.manualColor.brightness) }
         })
-        let manualBrightness = numberField(L10n.manualBrightness, brightness, get: { owner in
+        let manualBrightness = numberField(L10n.manualBrightness, brightness, sliderStep: 1, get: { owner in
             if case .manual(_, let value) = owner.settings.eyeShieldConfig.mode { return value * 100 }
             return owner.manualColor.brightness * 100
         }, set: { owner, value in
-            owner.edit { $0.eyeShieldConfig.mode = .manual(kelvin: owner.manualColor.kelvin, brightness: value * 0.01) }
+            owner.edit { $0.eyeShieldConfig.mode = .manual(kelvin: owner.manualColor.kelvin, brightness: value / 100) }
         })
         let manualControls = column([manualNote, row(L10n.manualKelvin, manualKelvin), row(L10n.manualBrightness, manualBrightness)])
         refreshers.append { owner in
@@ -642,13 +759,13 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
             choice(L10n.currentMode, L10n.scheduleOptions, get: {
                 switch $0.settings.eyeShieldConfig.mode {
                 case .wakeUpAnchor: return 0
-                case .scheduled: return 1
+                case .scheduled: return $0.settings.useSolarSchedule == true ? 3 : 1
                 case .manual: return 2
                 }
             }, set: { owner, index in
                 owner.edit { $0.applyEyeShieldScheduleKind(index, fallbackManual: owner.manualColor) }
             }),
-            manualControls,
+            solarNote, manualControls,
             heading(L10n.scheduleWakeUp),
             time(L10n.wakeTime, \.wakeUpAnchorSchedule.wakeUpMinute),
             number(L10n.awakeHours, \.wakeUpAnchorSchedule.awakeHours, 1...24),
@@ -704,12 +821,17 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     private func calibrationRows() -> [NSView] {
-        guard !dryDisplay else { return [detail(L10n.dryCalibrationUnavailable)] }
+        guard !dryDisplay || smoke else { return [detail(L10n.dryCalibrationUnavailable)] }
+        if smoke {
+            displays = [OnlineDisplay(id: UUID(), name: "Smoke Display")]
+            displayMenu.addItem(withTitle: displays[0].name)
+            displayMenu.selectItem(at: 0)
+        }
         bind(displayMenu) { owner, _ in owner.refresh() }
         let kelvin = numberField(L10n.displayKelvinOffset, -1500...1500, integral: true, get: {
             Double($0.calibration.kelvinDelta)
         }, set: { owner, value in owner.editCalibration { $0.kelvinDelta = Int(value) } })
-        let brightness = numberField(L10n.displayBrightnessScale, 0.5...1.5, get: { $0.calibration.brightnessScale },
+        let brightness = numberField(L10n.displayBrightnessScale, 0.5...1.5, sliderStep: 0.01, get: { $0.calibration.brightnessScale },
                                      set: { owner, value in owner.editCalibration { $0.brightnessScale = value } })
         calibrationFields.addFullWidthSubview(row(L10n.displayKelvinOffset, kelvin))
         calibrationFields.addFullWidthSubview(row(L10n.displayBrightnessScale, brightness))
@@ -905,6 +1027,21 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     // The smoke test drives the same controls and action handlers as a user.
+    var smokeScrollView: NSScrollView? { tabs.selectedTabViewItem?.view as? NSScrollView }
+    var smokeSolarLabel: NSTextField? { solarStatus }
+
+    var smokeTabSubviews: [NSView] {
+        func descendants(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + descendants($0) }
+        }
+        guard let document = smokeScrollView?.documentView else { return [] }
+        return descendants(document)
+    }
+
+    func smokeAdjustment(for field: NSTextField) -> NSControl? {
+        numericControls[ObjectIdentifier(field)]
+    }
+
     func submitBundleID(_ id: String, color: Bool = false) {
         let list = color ? colorList : fullscreenList
         list?.submit(id)

@@ -23,7 +23,7 @@ public final class SystemLumenClock: LumenClock {
     #endif
     public let calendar: Calendar
 
-    public init(calendar: Calendar = .current) {
+    public init(calendar: Calendar = .autoupdatingCurrent) {
         #if !os(Windows)
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)

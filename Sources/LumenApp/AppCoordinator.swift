@@ -10,10 +10,12 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     private let dryDisplay: Bool
     private let smokeClock: ManualClock?
     private let clock: SessionClock
+    let solarLocation: SolarLocation
     private let persistence: Persistence?
     private let wallpaperStore: WallpaperStore
     private let smokeWallpaperDirectory: URL?
     private var localeObserver: NSObjectProtocol?
+    private var timeZoneObserver: NSObjectProtocol?
     private var onboardingStep = 0
     private var wallpaperPicker: NSOpenPanel?
     private let previousStats: StatsStore?
@@ -42,11 +44,13 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     private var calibrationSave: DispatchWorkItem?
     private var preferencesWindowController: PreferencesWindowController?
     private var smokeRunner: UISmoke?
+    private var smokeCalibrations: [UUID: DisplayCalibrationOffset] = [:]
 
     init(smoke: Bool, dryDisplay: Bool) {
         let launchAgent = LaunchAgentManager(dryRun: smoke)
         self.launchAgent = launchAgent
         self.smoke = smoke
+        solarLocation = SolarLocation(dryRun: smoke)
         self.dryDisplay = smoke || dryDisplay
         let testClock = smoke ? ManualClock(currentDate: Date(), calendar: .current) : nil
         smokeClock = testClock
@@ -87,6 +91,13 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             guard let self = self else { return }
             if self.refreshLanguage() { self.render() }
         }
+        timeZoneObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.refreshPreferences()
+            self?.render()
+        }
+        solarLocation.onChange = { [weak self] in self?.render() }
         status.onClick = { [weak self] in self?.togglePopover() }
         capsule.onAction = { [weak self] in self?.breakAction($0) }
         overlay.onAction = { [weak self] in self?.breakAction($0) }
@@ -140,6 +151,8 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         if let localeObserver = localeObserver { NotificationCenter.default.removeObserver(localeObserver) }
+        if let timeZoneObserver = timeZoneObserver { NotificationCenter.default.removeObserver(timeZoneObserver) }
+        solarLocation.setEnabled(false)
         if !smoke { SingleInstanceGuard.shared.stopObserving() }
         cleanupSmokeWallpaper()
         if let screenObserver = screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
@@ -210,14 +223,32 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     private var desiredColor: EyeShieldOutput {
-        var config = settings.eyeShieldConfig
+        var config = effectiveEyeShieldConfig
         config.isEnabled = true
         // Manual controls display their selected values. The color model still enforces dark-room coupling.
         if case .manual = config.mode { config.darkRoomCouplingEnabled = false }
         return EyeShieldModel(config: config).evaluate(at: clock.currentDate, calendar: clock.calendar)
     }
 
+    private var effectiveEyeShieldConfig: EyeShieldConfig {
+        var config = settings.eyeShieldConfig
+        if tracksSun,
+           case let .ready(sunrise, sunset) = solarLocation.status(at: clock.currentDate, calendar: clock.calendar) {
+            var schedule = settings.timedSchedule
+            schedule.nightStartMinute = sunset
+            schedule.nightEndMinute = sunrise
+            config.mode = schedule.mode
+        }
+        return config
+    }
+
+    private var tracksSun: Bool {
+        settings.eyeShieldConfig.isEnabled && SolarLocation.usesSolarSchedule(settings)
+    }
+
     private func render() {
+        solarLocation.setEnabled(tracksSun)
+        preferencesWindowController?.refreshSolarStatus()
         if case .onBreak = engine.phase, !sleeping && !locked {
             if !presentingBreak {
                 presentingBreak = true
@@ -227,7 +258,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             presentingBreak = false
         }
         let reading = StatusReading(engine: engine)
-        let model = EyeShieldModel(config: settings.eyeShieldConfig)
+        let model = EyeShieldModel(config: effectiveEyeShieldConfig)
         let nightShift = display?.nightShiftMonitor.isNightShiftActive ?? false
         let output: EyeShieldOutput?
         if !sleeping && !locked && !emergency {
@@ -318,7 +349,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         popoverPanel = panel
         render()
         console.view.layoutSubtreeIfNeeded()
-        panel.show()
+        panel.show(observeExternalDismissal: !smoke)
     }
 
     private var combinedStats: StatsStore {
@@ -400,12 +431,15 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         case .eyeShield(let enabled):
             next.eyeShieldConfig.isEnabled = enabled
         case .kelvin(let kelvin):
+            next.useSolarSchedule = nil
             next.eyeShieldConfig.mode = .manual(kelvin: kelvin, brightness: desiredColor.brightness)
             if onboardingStep == 1 && !next.hasCompletedOnboarding { onboardingStep = 2 }
         case .brightness(let brightness):
+            next.useSolarSchedule = nil
             next.eyeShieldConfig.mode = .manual(kelvin: desiredColor.kelvin, brightness: brightness)
             if onboardingStep == 1 && !next.hasCompletedOnboarding { onboardingStep = 2 }
         case .scene(let kelvin, let brightness):
+            next.useSolarSchedule = nil
             next.eyeShieldConfig.mode = .manual(kelvin: kelvin, brightness: brightness)
             if onboardingStep == 1 && !next.hasCompletedOnboarding { onboardingStep = 2 }
         case .schedule(let index):
@@ -484,6 +518,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         if updated.globalResetHotkeyEnabled != previous.globalResetHotkeyEnabled {
             configureEmergencyReset()
         }
+        if smoke, let calibrations = calibrations { smokeCalibrations = calibrations }
         if let display = display, let calibrations = calibrations, display.calibrations != calibrations {
             display.calibrations = calibrations
             calibrationSave?.cancel()
@@ -581,7 +616,8 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     private func openPreferences() {
         if preferencesWindowController == nil {
             let controller = PreferencesWindowController(dryDisplay: dryDisplay, configDirectory: persistence?.supportDirectory,
-                                                         wallpaperStore: wallpaperStore)
+                                                         wallpaperStore: wallpaperStore, clock: clock,
+                                                         solarLocation: solarLocation, smoke: smoke)
             controller.onChange = { [weak self] in self?.applySettings($0, calibrations: $1) }
             controller.onPickWallpaper = { [weak self] in self?.chooseWallpaper(fromBreak: false) }
             controller.onRemoveWallpaper = { [weak self] in self?.removeWallpaper() }
@@ -601,7 +637,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     private func refreshPreferences() {
-        preferencesWindowController?.update(settings, calibrations: display?.calibrations ?? [:],
+        preferencesWindowController?.update(settings, calibrations: display?.calibrations ?? smokeCalibrations,
                                             manualColor: desiredColor)
     }
 
@@ -674,6 +710,13 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         (engine.idleConfig, engine.preBreakDurationSeconds, engine.blinkConfig, engine.arbiterConfig)
     }
     var smokeFocusSeconds: Double { engine.focusRemainingSeconds }
+    var smokeSettings: LumenSettings { settings }
+    var smokeEffectiveMode: EyeShieldMode { effectiveEyeShieldConfig.mode }
+    var smokeDisplayScale: Double? { smokeCalibrations.values.first?.brightnessScale }
+    func smokeChangeTimeZone(_ timeZone: TimeZone) {
+        smokeClock?.calendar.timeZone = timeZone
+        NotificationCenter.default.post(name: .NSSystemTimeZoneDidChange, object: nil)
+    }
     var smokePreferences: PreferencesWindowController? { preferencesWindowController }
     func smokeOpenPreferences() { command(.openPreferences) }
     func smokeRestoreTiming() {
@@ -747,11 +790,12 @@ private final class PopoverPanel: NSPanel {
         contentView = console.view
     }
 
-    func show() {
+    func show(observeExternalDismissal: Bool) {
         updateSize(console.view.frame.size)
         makeKeyAndOrderFront(nil)
         makeKey()
-        installMonitors()
+        // Scripted smoke actions own panel dismissal, independently of desktop input.
+        if observeExternalDismissal { installMonitors() }
     }
 
     func updateSize(_ size: NSSize) {

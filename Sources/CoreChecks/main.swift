@@ -861,21 +861,45 @@ testSingleInstanceLock()
 do {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = TimeZone(identifier: "Asia/Hong_Kong")!
+    let systemClock = SystemLumenClock()
+    let fixedClock = SystemLumenClock(calendar: calendar)
+    check(systemClock.calendar == .autoupdatingCurrent, "The default system clock uses an autoupdating calendar")
+    check(fixedClock.calendar == calendar, "An explicit system clock calendar stays fixed")
     let date = calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 12))!
     let times = SolarSchedule.times(at: date, calendar: calendar, latitude: 22.32, longitude: 114.17)
     check(times.map { (415...425).contains($0.sunrise) && (1058...1070).contains($0.sunset) } == true,
           "Hong Kong winter sunrise and sunset are in local time")
     check(SolarSchedule.times(at: date, calendar: calendar, latitude: 89, longitude: 0) == nil,
           "Polar night has no sunrise or sunset")
+    let summerDate = calendar.date(from: DateComponents(year: 2026, month: 6, day: 21, hour: 12))!
+    check(SolarSchedule.times(at: summerDate, calendar: calendar, latitude: 89, longitude: 0) == nil,
+          "Polar day has no sunrise or sunset")
+    check(SolarSchedule.times(at: date, calendar: calendar, latitude: .nan, longitude: 0) == nil &&
+          SolarSchedule.times(at: date, calendar: calendar, latitude: 0, longitude: 181) == nil,
+          "Non-finite or out-of-range coordinates have no solar schedule")
+    var utcCalendar = calendar
+    utcCalendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let utcTimes = SolarSchedule.times(at: date, calendar: utcCalendar, latitude: 22.32, longitude: 114.17)
+    check(times.map { (1440 + $0.sunrise - 480) % 1440 } == utcTimes?.sunrise &&
+          times.map { (1440 + $0.sunset - 480) % 1440 } == utcTimes?.sunset && utcTimes != nil,
+          "Solar times track the calendar time zone and wrap sunrise across midnight")
     var settings = LumenSettings()
     let manual = (kelvin: 5000, brightness: 0.9)
     settings.applyEyeShieldScheduleKind(3, fallbackManual: manual)
     let saved = try JSONEncoder().encode(settings)
     var restored = try JSONDecoder().decode(LumenSettings.self, from: saved)
+    check(restored == settings, "Solar settings round-trip without changing fixed schedule values")
     check(restored.useSolarSchedule == true && restored.eyeShieldConfig.mode == restored.timedSchedule.mode,
           "Solar mode persists with a fixed schedule fallback")
     restored.applyEyeShieldScheduleKind(1, fallbackManual: manual)
     check(restored.useSolarSchedule != true, "Fixed schedule disables solar mode")
+    for (index, mode) in [(0, settings.wakeUpAnchorSchedule.mode),
+                         (2, .manual(kelvin: manual.kelvin, brightness: manual.brightness))] {
+        var nonSolar = settings
+        nonSolar.applyEyeShieldScheduleKind(index, fallbackManual: manual)
+        check(nonSolar.useSolarSchedule != true && nonSolar.eyeShieldConfig.mode == mode,
+              "Selecting non-scheduled mode \(index) clears the solar flag")
+    }
 } catch {
     check(false, "Solar settings checks threw: \(error)")
 }

@@ -3,6 +3,16 @@ import AppKit
 import LumenInstanceLock
 #endif
 
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--ui-smoke-generate-wallpaper" {
+    do {
+        try UISmoke.makeWallpaper(at: URL(fileURLWithPath: CommandLine.arguments[2]))
+        exit(EXIT_SUCCESS)
+    } catch {
+        NSLog("LumenRest fixture generation failed: %@", error.localizedDescription)
+        exit(EXIT_FAILURE)
+    }
+}
+
 let smoke = CommandLine.arguments.contains("--ui-smoke")
 let dryDisplay = ProcessInfo.processInfo.environment["LUMEN_DRY_DISPLAY"] == "1"
 if !smoke {

@@ -253,12 +253,28 @@ enum L10n {
     }
 
     static var presetOptions: [String] { [preset202020, presetPomodoro, presetDeepWork, presetCustom] }
-    static var scheduleOptions: [String] { [scheduleWakeUp, scheduleTimed, scheduleManual] }
+    static var scheduleOptions: [String] { [scheduleWakeUp, scheduleTimed, scheduleManual, tr("日出日落", "Sunrise & Sunset")] }
+    static var solarDisabled: String { tr("启用护眼后获取位置。", "Enable Eye Shield to use your location.") }
+    static var solarAuthorizing: String {
+        tr("正在等待定位，暂用固定时段。", "Waiting for location. Using the fixed schedule for now.")
+    }
+    static var solarDenied: String {
+        tr("定位权限被拒绝或受限。请前往系统设置开启定位权限，当前使用固定时段。",
+           "Location access is denied or restricted. Enable it in System Settings. Using the fixed schedule.")
+    }
+    static var solarUnavailable: String {
+        tr("当前位置暂无有效日出日落时间，正在使用固定时段。",
+           "Sunrise and sunset are unavailable at this location. Using the fixed schedule.")
+    }
+    static func solarTimes(sunrise: Int, sunset: Int) -> String {
+        func time(_ minute: Int) -> String { String(format: "%02d:%02d", minute / 60, minute % 60) }
+        return tr("日出 \(time(sunrise)) · 日落 \(time(sunset))", "Sunrise \(time(sunrise)) · Sunset \(time(sunset))")
+    }
     static var breakModeOptions: [String] { [skippable, enforced] }
     static var fullscreenOptions: [String] { [fullscreenOverlay, fullscreenCornerHUD, fullscreenDefer] }
     static var statusBarOptions: [String] { [ringAndCountdown, ringOnly, iconOnly] }
     static var nightShiftOptions: [String] { [nightShiftPrompt, nightShiftAutoYield] }
-    static var preferencesSections: [String] { [rhythmAndIdle, eyeShieldAndSchedules, allowlists, generalAndShortcuts] }
+    static var preferencesSections: [String] { [rhythmAndIdle, eyeShieldAndSchedules, allowlists, generalAndShortcuts, tr("关于", "About")] }
     static var languageOptions: [String] { AppLanguage.allCases.map(languageTitle) }
     static var backgroundOptions: [String] { BreakBackgroundStyle.allCases.map(backgroundTitle) }
 

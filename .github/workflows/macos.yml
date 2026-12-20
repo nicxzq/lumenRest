@@ -1,0 +1,45 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify disk image
+        run: ./scripts/package.sh
+      - name: Check shared and macOS behavior
+        run: ./.build/release/CoreChecks
+      - name: Verify package architecture
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(lipo -archs dist/LumenRest.app/Contents/MacOS/LumenApp)" = "$PACKAGE_ARCH"
+          mv dist/LumenRest.dmg "dist/LumenRest-macos-$PACKAGE_ARCH.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumenRest-macos-${{ matrix.arch }}
+          path: dist/LumenRest-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error

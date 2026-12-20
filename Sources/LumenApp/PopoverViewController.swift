@@ -405,7 +405,7 @@ final class PopoverViewController: NSViewController {
         let manual: Bool
         switch settings.eyeShieldConfig.mode {
         case .wakeUpAnchor: schedule.selectItem(at: 0); manual = false
-        case .scheduled: schedule.selectItem(at: 1); manual = false
+        case .scheduled: schedule.selectItem(at: settings.useSolarSchedule == true ? 3 : 1); manual = false
         case .manual: schedule.selectItem(at: 2); manual = true
         }
         kelvin.doubleValue = Double(values.kelvin)

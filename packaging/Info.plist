@@ -31,6 +31,8 @@
     <string>12.0</string>
     <key>LSMultipleInstancesProhibited</key>
     <true/>
+    <key>NSLocationUsageDescription</key>
+    <string>LumenRest uses your approximate location to calculate local sunrise and sunset. / LumenRest 使用您的大致位置计算本地日出与日落时间。</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
