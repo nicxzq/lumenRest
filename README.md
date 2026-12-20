@@ -1,83 +1,58 @@
 # LumenRest
 
-A lightweight native eye-care and break-reminder app for macOS 12.7.6+ and Windows x64. Both editions live on `main` and share the Swift core.
+**简体中文** · [English](README.en.md)
 
-## Features
+[下载 v1.0.0 预览版](https://github.com/nicxzq/lumenRest/releases/tag/v1.0.0)
 
-- **Eye Shield (Hardware Gamma LUT & Schedules)**
-  - Writes a 256-sample color-temperature (`1900K–6500K`) and software-brightness (`35%–100%`) curve via `CGSetDisplayTransferByTable`, with a click-through `FallbackDimmingOverlay` for incompatible external displays.
-  - Supports **Wake-based**, **Timed schedule**, **Sunrise & Sunset** (offline NOAA solar math + opt-in local CoreLocation), and **Manual** modes, plus dark-room brightness coupling and per-display calibration offsets.
-  - Built-in Night Shift conflict detection (prompt or auto-yield), automatic color-critical app suspension (Photoshop, Lightroom, Final Cut, DaVinci Resolve, plus custom allowlists), and a global emergency reset hotkey (`Cmd + Ctrl + Option + R`).
-- **Focus & Break Engine**
-  - Built-in **20-20-20**, **Pomodoro**, **Deep Work**, and **Custom** rhythms, plus independent subtle blink reminders.
-  - Dual-threshold idle detection (pause timer at `T1`, count as a natural break at `T2` or on screen lock/sleep) with idle tracking suspended during breaks.
-  - Smart **BreakArbiter** respects camera/microphone meetings (`CoreAudio` / `CoreMediaIO`), active typing grace, and full-screen app policies (overlay, allowlisted corner HUD, or defer up to a configurable cap).
-- **Aesthetic Multi-Screen Break Overlays**
-  - Borderless `nonactivatingPanel` overlays that cover native macOS full-screen Spaces without switching Spaces, with **Dynamic Sky**, **Aurora Wave**, **Starlight Field**, **Minimal Flip Clock**, and **Custom Image** backdrops.
-  - Supports **Skippable** mode (double-`Esc` / snooze / end early) and **Enforced** mode (5-second hold-to-exit escape and lock-screen prompt).
-- **Lightweight & Self-Contained**
-  - Single-instance lock (`flock` + activation handoff), 3-step interactive onboarding, live Chinese/English switching (`Follow System` / `简体中文` / `English`), and optional `LaunchAgent` startup.
-  - Note: An experimental Windows native Swift/WinSDK port (`Sources/LumenWindows*`) is under active development in the repository; see `docs/windows-verification.md` for Windows parity status.
+LumenRest 是一款轻量的原生护眼与休息提醒应用，支持 macOS 12.7.6 及以上版本和 Windows x64。两个版本共用 Swift 核心，分别通过 macOS 菜单栏和 Windows 系统托盘操作。
 
-## Requirements & Building (macOS)
+## 下载安装
 
-- **macOS 12.7.6+** (`x86_64` or `arm64`)
-- Xcode Command Line Tools (`Swift 5.7+`; full `Xcode.app` is not required)
+打开 [v1.0.0 发布页](https://github.com/nicxzq/lumenRest/releases/tag/v1.0.0)，在 **Assets** 中选择对应的文件。
 
-On machines where CLT misses `PackageDescription.swiftmodule` for `swift build`, use the direct `swiftc` build script:
+| 平台 | 文件 | 用法 |
+| --- | --- | --- |
+| Windows x64 安装版 | `LumenRest-windows-x64-setup.exe` | 双击安装 |
+| Windows x64 便携版 | `LumenRest-windows-x64.zip` | 将整个 ZIP 解压到同一目录，再双击 `LumenRest.exe` |
+| macOS Apple Silicon | `LumenRest-macos-arm64.dmg` | 打开 DMG，将 LumenRest 拖入「应用程序」 |
+| macOS Intel | `LumenRest-macos-x86_64.dmg` | 打开 DMG，将 LumenRest 拖入「应用程序」 |
+
+Windows 成品包已包含 Swift 和 Visual C++ 运行库，无需另行安装开发工具。macOS 应用采用 ad-hoc 签名，Windows 安装器未签名。Windows 已通过 CI 的便携版启动、安装版启动和卸载检查，真实桌面和显示器交互仍待[验收](docs/windows-verification.md)。
+
+## 主要功能
+
+- **护眼调节**：根据起床时间、固定时段或当地日出日落调整屏幕色温和亮度，也可手动设置。macOS 版支持逐屏校准及 Night Shift 冲突提示。
+- **专注与休息**：内置 20-20-20、番茄钟、深度工作和自定义节律，可单独开启眨眼提醒。根据空闲、会议和全屏状态调整提醒时机。
+- **休息屏保**：提供动态天空、极光、星空、翻页时钟和自定义图片等背景，可设置跳过或强制休息模式。
+- **日常使用**：支持简体中文、英文和跟随系统，可设置登录时自动启动。
+
+## 从源码构建
+
+### macOS
+
+安装 Xcode Command Line Tools（Swift 5.7 或更新版本），然后在仓库根目录运行：
 
 ```bash
-# Debug build & run unit checks
-./scripts/build.sh debug
-./.build/debug/CoreChecks
-
-# Release build & run unit checks
 ./scripts/build.sh release
 ./.build/release/CoreChecks
-
-# Dry-display UI & memory smoke test
-LUMEN_DRY_DISPLAY=1 ./.build/release/LumenApp --ui-smoke
-```
-
-To build the self-signed app bundle and DMG (`dist/LumenRest.app` and `dist/LumenRest.dmg`):
-
-```bash
 ./scripts/package.sh
 ```
 
-## Project Layout
+打包产物位于 `dist/LumenRest.app` 和 `dist/LumenRest.dmg`。
 
-```text
-Package.swift        # Selects the platform targets and shared core
-Sources/
-├── LumenCore/       # Pure Swift state machine, BreakArbiter, EyeShieldModel, SolarSchedule, Settings
-├── LumenDisplay/    # Multi-display Gamma LUT engine, fallback overlay, Night Shift monitor, Carbon hotkey
-├── LumenSensors/    # Idle time, CoreAudio/CoreMediaIO meeting detection, allowlists, sleep/lock events
-├── LumenApp/        # LSUIElement menu bar shell, popover, preferences, solar location, break overlays
-├── LumenWindows*/   # Windows tray app and WinSDK interop modules
-├── LumenSpike/      # Phase 1 low-level API & footprint spike probe
-└── CoreChecks/      # Deterministic assertion test suite
-scripts/             # Per-platform build and packaging entry points
-packaging/           # macOS bundle metadata and Windows installer configuration
-.github/workflows/   # Per-platform GitHub Actions workflows
-dist/                # Local build output, ignored by Git
-```
+### Windows x64
 
-## Automated packages
+安装 Swift 工具链、MSVC C++ Build Tools 和 Windows SDK。当前 CI 使用 Swift 6.4.1。源码编译、便携版打包和安装版的步骤见 [Windows 构建与验收](docs/windows-verification.md)。
 
-Pushes to `main`, pull requests targeting `main`, and pushes of `v*` tags build the same source revision on both platforms. Each workflow also supports manual runs. After checks pass, download the matching package from the workflow run's **Artifacts** section.
+## 仓库结构与打包
 
-| Platform | Artifact | Packages |
-| --- | --- | --- |
-| macOS Apple Silicon | `LumenRest-macos-arm64` | `LumenRest-macos-arm64.dmg` |
-| macOS Intel | `LumenRest-macos-x86_64` | `LumenRest-macos-x86_64.dmg` |
-| Windows x64 | `LumenRest-windows-x64` | Portable ZIP and Inno Setup EXE |
+`Package.swift` 按平台选择目标。`Sources/LumenCore` 存放共享逻辑，`Sources/LumenApp` 存放 macOS 应用，`Sources/LumenWindows*` 存放 Windows 应用和 WinSDK 模块。平台打包脚本位于 `scripts/`，本地安装包输出到 `dist/`。
 
-Before tagging a tested `main` commit, update `CFBundleShortVersionString` and `CFBundleVersion` in `packaging/Info.plist`. The Windows installer reads its version from `CFBundleShortVersionString`. Use the matching `vX.Y.Z` tag to build release candidates for all platforms. Publishing those files as a GitHub Release is a separate step. The macOS app is ad-hoc signed and the Windows installer is unsigned.
+推送到 `main`、创建面向 `main` 的拉取请求或推送 `v*` 标签时，[GitHub Actions](https://github.com/nicxzq/lumenRest/actions) 会构建两个平台。开发构建可从运行页的 **Artifacts** 下载，公开版本可从 [Releases](https://github.com/nicxzq/lumenRest/releases) 下载。版本号和打包细节见 [英文文档](README.en.md#automated-packages)。
 
-## Docs & Feedback
+## 文档与反馈
 
-- Design spec: `docs/superpowers/specs/2026-12-17-lumenrest-design.md`
-- Phase 1 spike report: `docs/phase1-spike-report.md`
-- Website: [carlxu.cn](https://carlxu.cn)
-- Feedback: `xzq123@gmail.com`
+- [设计文档](docs/superpowers/specs/2026-12-17-lumenrest-design.md)
+- [Windows 验收清单](docs/windows-verification.md)
+- [项目作者网站](https://carlxu.cn)
+- 反馈邮箱：xzq123@gmail.com
