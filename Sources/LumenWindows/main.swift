@@ -105,7 +105,7 @@ private func run() {
     _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT(bitPattern: -4))
     guard let instance = GetModuleHandleW(nil),
           let mutex = wide(launchSmoke ? "Local\\LumenRest.Windows.Smoke" : "Local\\LumenRest.Windows.Tray",
-                           { CreateMutexW(nil, 0, $0) })
+                           { CreateMutexW(nil, false, $0) })
     else {
         if launchSmoke { ExitProcess(1) }
         startupFailure()
@@ -142,7 +142,7 @@ private func run() {
     guard started else { startupFailure(); return }
 
     var message = MSG()
-    while GetMessageW(&message, nil, 0, 0) > 0 {
+    while GetMessageW(&message, nil, 0, 0) {
         if app.processPreferencesMessage(&message) { continue }
         TranslateMessage(&message)
         DispatchMessageW(&message)

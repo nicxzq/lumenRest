@@ -12,6 +12,16 @@ private let defaultColorExclusions: Set<String> = [
     "photoshop.exe", "lightroom.exe", "lightroomclassic.exe", "resolve.exe"
 ]
 
+// With TPM_RETURNCMD the native return value is a command ID. WinSDK imports
+// TrackPopupMenu as Bool, so call its original 32-bit ABI to preserve that ID.
+private func trackPopupMenuCommand(_ menu: HMENU, _ flags: UINT, _ x: Int32, _ y: Int32,
+                                  _ reserved: Int32, _ owner: HWND, _ bounds: UnsafePointer<RECT>?) -> Int32 {
+    typealias Native = @convention(c) (HMENU?, UINT, Int32, Int32, Int32, HWND?, UnsafePointer<RECT>?) -> Int32
+    guard let user32 = wide("user32.dll", GetModuleHandleW),
+          let entry = GetProcAddress(user32, "TrackPopupMenu") else { return 0 }
+    return unsafeBitCast(entry, to: Native.self)(menu, flags, x, y, reserved, owner, bounds)
+}
+
 final class WindowsApp {
     let clock = SessionClock()
     let rest: RestWindows
@@ -108,7 +118,7 @@ final class WindowsApp {
             guard SetTimer(window, 1, 250, nil) != 0,
                   let rawIcon = lumen_windows_create_tray_icon(0.5),
                   let icon = HICON(bitPattern: Int(bitPattern: rawIcon)) else { return false }
-            return DestroyIcon(icon) != 0 && preferencesWindow.runSmoke(owner: window)
+            return DestroyIcon(icon) && preferencesWindow.runSmoke(owner: window)
         }
         updateSolarLocation()
         do { eyeShield.calibrations = try store.loadDisplayCalibrations() }
@@ -210,7 +220,7 @@ final class WindowsApp {
         guard let window = window else { return }
         if hotkeyRegistered { UnregisterHotKey(window, resetHotkey) }
         hotkeyRegistered = settings.globalResetHotkeyEnabled &&
-            RegisterHotKey(window, resetHotkey, UINT(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT), 0x52) != 0
+            RegisterHotKey(window, resetHotkey, UINT(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT), 0x52)
     }
 
     private func saveStats() {
@@ -251,7 +261,7 @@ final class WindowsApp {
         case .finish:
             clock.finishBreak(in: engine, snapshot: snapshot)
         case .lock:
-            if LockWorkStation() == 0 { report(tr("Unable to lock Windows", "无法锁定 Windows")) }
+            if !LockWorkStation() { report(tr("Unable to lock Windows", "无法锁定 Windows")) }
         case .escape:
             guard engine.emergencyEscapeBreak(heldSeconds: held) else { return }
             engine.handleSystemUnlockOrWake()
@@ -436,9 +446,9 @@ final class WindowsApp {
             for (index, unit) in tip.enumerated() { units[index] = unit }
         }
         if trayAdded {
-            trayAdded = Shell_NotifyIconW(DWORD(NIM_MODIFY), &data) != 0
+            trayAdded = Shell_NotifyIconW(DWORD(NIM_MODIFY), &data)
         } else {
-            trayAdded = Shell_NotifyIconW(DWORD(NIM_ADD), &data) != 0
+            trayAdded = Shell_NotifyIconW(DWORD(NIM_ADD), &data)
             if trayAdded {
                 data.uVersion = UINT(NOTIFYICON_VERSION_4)
                 _ = Shell_NotifyIconW(DWORD(NIM_SETVERSION), &data)
@@ -470,12 +480,12 @@ final class WindowsApp {
             let units = bytes.bindMemory(to: WCHAR.self)
             for (index, unit) in message.utf16.prefix(units.count - 1).enumerated() { units[index] = unit }
         }
-        promptedOnboarding = Shell_NotifyIconW(DWORD(NIM_MODIFY), &data) != 0
+        promptedOnboarding = Shell_NotifyIconW(DWORD(NIM_MODIFY), &data)
     }
 
     func reopen() {
         var point = POINT()
-        if GetCursorPos(&point) != 0 { showMenu(at: point) }
+        if GetCursorPos(&point) { showMenu(at: point) }
     }
 
     func processPreferencesMessage(_ message: inout MSG) -> Bool {
@@ -516,7 +526,7 @@ final class WindowsApp {
             // Version 4 uses the events above. This also handles older shells.
             if parameter == LPARAM(WM_LBUTTONUP) || parameter == LPARAM(WM_RBUTTONUP) {
                 var point = POINT()
-                if GetCursorPos(&point) != 0 { showMenu(at: point) }
+                if GetCursorPos(&point) { showMenu(at: point) }
             }
         default: break
         }
@@ -542,7 +552,7 @@ final class WindowsApp {
         func submenu(_ label: String, parent: HMENU? = nil) -> HMENU? {
             guard let child = CreatePopupMenu() else { return nil }
             let result = wide(label) { AppendMenuW(parent ?? menu, UINT(MF_POPUP), UINT_PTR(UInt(bitPattern: child)), $0) }
-            guard result != 0 else { DestroyMenu(child); return nil }
+            guard result else { DestroyMenu(child); return nil }
             return child
         }
 
@@ -786,7 +796,7 @@ final class WindowsApp {
         item(menu, tr("Reset current round", "重置本轮"), enabled: !resting) { self.reset() }
         item(menu, tr("Quit LumenRest", "退出 LumenRest")) { PostQuitMessage(0) }
         SetForegroundWindow(window)
-        let selected = TrackPopupMenu(menu, UINT(TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON),
+        let selected = trackPopupMenuCommand(menu, UINT(TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON),
                                       point.x, point.y, 0, window, nil)
         if selected > 0 && Int(selected) <= commands.count {
             commands[Int(selected) - 1]()
@@ -912,7 +922,7 @@ final class WindowsApp {
                 dialog.nMaxFile = DWORD(filename.count)
                 dialog.lpstrFilter = filter.baseAddress
                 dialog.Flags = DWORD(OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER)
-                return GetOpenFileNameW(&dialog) != 0
+                return GetOpenFileNameW(&dialog)
             }
         }
         guard selected else { return }

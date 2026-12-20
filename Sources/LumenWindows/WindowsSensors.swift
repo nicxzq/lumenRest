@@ -18,7 +18,7 @@ func displayBounds(_ monitor: HMONITOR?) -> DisplayBounds? {
     guard let monitor = monitor else { return nil }
     var info = MONITORINFO()
     info.cbSize = DWORD(MemoryLayout<MONITORINFO>.size)
-    guard GetMonitorInfoW(monitor, &info) != 0 else { return nil }
+    guard GetMonitorInfoW(monitor, &info) else { return nil }
     return DisplayBounds(frame: info.rcMonitor, workArea: info.rcWork, primary: info.dwFlags & 1 != 0, monitor: monitor)
 }
 
@@ -28,14 +28,14 @@ func displayIdentity(_ monitor: HMONITOR) -> (key: String, label: String)? {
     let found = withUnsafeMutablePointer(to: &info) {
         $0.withMemoryRebound(to: MONITORINFO.self, capacity: 1) { GetMonitorInfoW(monitor, $0) }
     }
-    guard found != 0 else { return nil }
+    guard found else { return nil }
     let adapter = withUnsafeBytes(of: info.szDevice) {
         String(decoding: $0.bindMemory(to: WCHAR.self).prefix { $0 != 0 }, as: UTF16.self)
     }
     var device = DISPLAY_DEVICEW()
     device.cb = DWORD(MemoryLayout<DISPLAY_DEVICEW>.size)
     // EDD_GET_DEVICE_INTERFACE_NAME returns a persistent monitor interface path.
-    let identified = wide(adapter) { EnumDisplayDevicesW($0, 0, &device, 1) } != 0
+    let identified = wide(adapter) { EnumDisplayDevicesW($0, 0, &device, 1) }
     guard identified else { return nil }
     let key = withUnsafeBytes(of: device.DeviceID) {
         String(decoding: $0.bindMemory(to: WCHAR.self).prefix { $0 != 0 }, as: UTF16.self)
@@ -54,7 +54,7 @@ func activeDisplays() -> [DisplayBounds] {
                let result = UnsafeMutablePointer<[DisplayBounds]>(bitPattern: Int(truncatingIfNeeded: context)) {
                 result.pointee.append(display)
             }
-            return 1
+            return WindowsBool(true)
         }, LPARAM(Int(bitPattern: result)))
     }
     return displays
@@ -73,7 +73,7 @@ final class WindowsSensors {
         keyboard.usUsage = 0x06
         keyboard.dwFlags = DWORD(RIDEV_INPUTSINK)
         keyboard.hwndTarget = window
-        return RegisterRawInputDevices(&keyboard, 1, UInt32(MemoryLayout<RAWINPUTDEVICE>.size)) != 0
+        return RegisterRawInputDevices(&keyboard, 1, UInt32(MemoryLayout<RAWINPUTDEVICE>.size))
     }
 
     /// Retain timing and the Esc edge only. Scan codes and typed content are never stored.
@@ -104,7 +104,7 @@ final class WindowsSensors {
     func idleSeconds() -> Double {
         var input = LASTINPUTINFO()
         input.cbSize = UINT(MemoryLayout<LASTINPUTINFO>.size)
-        guard GetLastInputInfo(&input) != 0 else { return .infinity }
+        guard GetLastInputInfo(&input) else { return .infinity }
         let now = GetTickCount64()
         if previousInputTick != input.dwTime {
             let elapsed = Double(DWORD(truncatingIfNeeded: now) &- input.dwTime) / 1000
@@ -125,8 +125,8 @@ final class WindowsSensors {
 
         var frame = RECT()
         let style = DWORD(truncatingIfNeeded: GetWindowLongW(window, GWL_STYLE))
-        guard !((style & DWORD(WS_CAPTION)) == DWORD(WS_CAPTION) && IsZoomed(window) != 0),
-              GetWindowRect(window, &frame) != 0,
+        guard !((style & DWORD(WS_CAPTION)) == DWORD(WS_CAPTION) && IsZoomed(window)),
+              GetWindowRect(window, &frame),
               frame.left <= display.frame.left, frame.top <= display.frame.top,
               frame.right >= display.frame.right, frame.bottom >= display.frame.bottom
         else { return snapshot }
@@ -145,7 +145,7 @@ final class WindowsSensors {
         GetWindowThreadProcessId(window, &processID)
         if let previous = lastProcess, previous.id == processID { return previous.name }
         guard processID != GetCurrentProcessId(),
-              let process = OpenProcess(DWORD(PROCESS_QUERY_LIMITED_INFORMATION), 0, processID)
+              let process = OpenProcess(DWORD(PROCESS_QUERY_LIMITED_INFORMATION), false, processID)
         else { return nil }
         defer { CloseHandle(process) }
 
@@ -154,7 +154,7 @@ final class WindowsSensors {
         let found = buffer.withUnsafeMutableBufferPointer {
             QueryFullProcessImageNameW(process, 0, $0.baseAddress, &count)
         }
-        guard found != 0 else { return nil }
+        guard found else { return nil }
         let path = String(decoding: buffer.prefix(Int(count)), as: UTF16.self)
         guard let name = path.split(separator: "\\").last.map(String.init) else { return nil }
         lastProcess = (processID, name)
@@ -164,8 +164,8 @@ final class WindowsSensors {
 
 /// Swift's WinSDK module map does not expose wtsapi32.h.
 final class SessionNotifications {
-    private typealias Register = @convention(c) (HWND?, DWORD) -> BOOL
-    private typealias Unregister = @convention(c) (HWND?) -> BOOL
+    private typealias Register = @convention(c) (HWND?, DWORD) -> Int32
+    private typealias Unregister = @convention(c) (HWND?) -> Int32
 
     private let library: HMODULE
     private let unregister: Unregister

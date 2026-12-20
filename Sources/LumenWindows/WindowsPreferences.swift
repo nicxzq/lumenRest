@@ -123,7 +123,7 @@ final class WindowsPreferences {
         guard visible else { return true }
         ShowWindow(window, SW_SHOWNORMAL)
         SetForegroundWindow(window)
-        if guidedSetup, let first = GetNextDlgTabItem(window, nil, 0) {
+        if guidedSetup, let first = GetNextDlgTabItem(window, nil, false) {
             SetFocus(first)
         } else if let selector = pageSelector {
             SetFocus(selector)
@@ -161,8 +161,8 @@ final class WindowsPreferences {
     /// Win32 supplies Tab/Shift-Tab, default-button Enter and Escape handling.
     func processMessage(_ message: inout MSG) -> Bool {
         guard let window = window, let target = message.hwnd,
-              target == window || IsChild(window, target) != 0 else { return false }
-        return IsDialogMessageW(window, &message) != 0
+              target == window || IsChild(window, target) else { return false }
+        return IsDialogMessageW(window, &message)
     }
 
     fileprivate func receive(_ window: HWND, _ message: UINT, _ wParam: WPARAM, _ lParam: LPARAM) -> LRESULT? {
@@ -170,7 +170,7 @@ final class WindowsPreferences {
         case UINT(WM_ERASEBKGND):
             var rect = RECT()
             GetClientRect(window, &rect)
-            FillRect(HDC(bitPattern: Int(bitPattern: wParam)), &rect, GetSysColorBrush(Int32(COLOR_BTNFACE)))
+            FillRect(HDC(bitPattern: Int(truncatingIfNeeded: wParam)), &rect, GetSysColorBrush(Int32(COLOR_BTNFACE)))
             return 1
         case UINT(WM_CLOSE):
             close()
@@ -223,7 +223,7 @@ final class WindowsPreferences {
 
     private func frameWindow(_ window: HWND, work: RECT?, origin: POINT?) {
         var rect = RECT(left: 0, top: 0, right: scaled(552), bottom: scaled(382))
-        AdjustWindowRectExForDpi(&rect, preferencesStyle, 0, preferencesExtendedStyle, UINT(dpi))
+        AdjustWindowRectExForDpi(&rect, preferencesStyle, false, preferencesExtendedStyle, UINT(dpi))
         var width = rect.right - rect.left
         var height = rect.bottom - rect.top
         var x = origin?.x ?? 0
@@ -261,9 +261,9 @@ final class WindowsPreferences {
             else { y = 48 + item.y * rowHeight }
             let x = item.x < 0 ? contentWidth + item.x : item.x
             let width = item.width <= 0 ? contentWidth - x + item.width : item.width
-            MoveWindow(item.control, scaled(x), scaled(y), scaled(max(1, width)), scaled(item.height), 1)
+            MoveWindow(item.control, scaled(x), scaled(y), scaled(max(1, width)), scaled(item.height), true)
         }
-        InvalidateRect(window, nil, 1)
+        InvalidateRect(window, nil, true)
     }
 
     private func updateFont() {
@@ -372,14 +372,14 @@ final class WindowsPreferences {
         let selected = selection(choice)
         for field in fields {
             if let required = field.requiredChoice {
-                EnableWindow(field.control, selected == required ? 1 : 0)
+                EnableWindow(field.control, selected == required)
             }
         }
     }
 
     private func collect() -> LumenSettings? {
         var next = draft
-        for field in fields where IsWindowEnabled(field.control) != 0 {
+        for field in fields where IsWindowEnabled(field.control) {
             do { try field.read(&next) }
             catch {
                 showError((error as? FieldError)?.message ?? error.localizedDescription)
@@ -427,7 +427,7 @@ final class WindowsPreferences {
         if !buildPage(focusSelector: false) {
             showError(tr("Could not open the setup step.", "无法打开引导步骤。"))
             close()
-        } else if let window = window, let first = GetNextDlgTabItem(window, nil, 0) {
+        } else if let window = window, let first = GetNextDlgTabItem(window, nil, false) {
             SetFocus(first)
         }
     }

@@ -72,7 +72,7 @@ final class RestWindows {
             }
         }
         for panel in panels where panel.interactive || next.layout == .blink || backgroundChanged || needsWindows {
-            InvalidateRect(panel.window, nil, 0)
+            InvalidateRect(panel.window, nil, false)
         }
     }
 
@@ -178,8 +178,8 @@ final class RestWindows {
     func checkPress(now: Double) {
         guard let press = pressed, press.action == .escape, let hold = content?.holdSeconds else { return }
         var cursor = POINT()
-        guard GetAsyncKeyState(VK_LBUTTON) < 0, GetCursorPos(&cursor) != 0,
-              ScreenToClient(press.window, &cursor) != 0,
+        guard GetAsyncKeyState(VK_LBUTTON) < 0, GetCursorPos(&cursor),
+              ScreenToClient(press.window, &cursor),
               hit(press.window, at: cursor) == .escape
         else { cancelPress(); return }
         let elapsed = now - press.started
@@ -271,7 +271,7 @@ final class RestWindows {
         _ = SetStretchBltMode(context, HALFTONE)
         return StretchBlt(context, 0, 0, frame.right, frame.bottom, source,
                           (image.bmWidth - cropWidth) / 2, (image.bmHeight - cropHeight) / 2,
-                          cropWidth, cropHeight, DWORD(SRCCOPY)) != 0
+                          cropWidth, cropHeight, DWORD(SRCCOPY))
     }
 
     private func releaseBackdrop() {

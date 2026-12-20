@@ -170,11 +170,11 @@ final class WindowsEyeShield {
         let instance = GetModuleHandleW(nil)
         let styles = DWORD(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
         let host = wide("Static") {
-            CreateWindowExW(styles, $0, nil, DWORD(WS_POPUP | WS_CLIPCHILDREN), rect.left, rect.top,
+            CreateWindowExW(styles, $0, nil, DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN), rect.left, rect.top,
                             width, height, nil, nil, instance, nil)
         }
         guard let host = host else { return nil }
-        guard SetLayeredWindowAttributes(host, 0, 255, DWORD(LWA_ALPHA)) != 0,
+        guard SetLayeredWindowAttributes(host, 0, 255, DWORD(LWA_ALPHA)),
               let child = wide("Magnifier", {
                   CreateWindowExW(0, $0, nil, DWORD(WS_CHILD | WS_VISIBLE), 0, 0,
                                   width, height, host, nil, instance, nil)
@@ -201,11 +201,11 @@ final class WindowsEyeShield {
         // Refresh the stationary magnifier source as the desktop changes beneath it.
         SetTimer(panel.host, 1, 16, { window, _, _, _ in
             if let window = window, let child = GetWindow(window, UINT(GW_CHILD)) {
-                _ = InvalidateRect(child, nil, 0)
+                _ = InvalidateRect(child, nil, false)
             }
         }) != 0
             && SetWindowPos(panel.host, HWND(bitPattern: -1), 0, 0, 0, 0,
-                            UINT(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)) != 0
+                            UINT(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW))
     }
 
     private func closePanels() {
@@ -244,9 +244,9 @@ final class WindowsEyeShield {
             }
         }
         dimmingWindows = dimmingWindows.filter { _, window in
-            let ready = SetLayeredWindowAttributes(window, 0, alpha, DWORD(LWA_ALPHA)) != 0 &&
+            let ready = SetLayeredWindowAttributes(window, 0, alpha, DWORD(LWA_ALPHA)) &&
                 SetWindowPos(window, HWND(bitPattern: -1), 0, 0, 0, 0,
-                             UINT(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)) != 0
+                             UINT(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW))
             if !ready { DestroyWindow(window) }
             return ready
         }
@@ -261,11 +261,11 @@ final class WindowsEyeShield {
 }
 
 private final class MagnifierAPI {
-    typealias Lifecycle = @convention(c) () -> BOOL
-    typealias Matrix = @convention(c) (HWND?, UnsafeMutablePointer<Float>?) -> BOOL
-    typealias SetSource = @convention(c) (HWND?, RECT) -> BOOL
-    typealias GetSource = @convention(c) (HWND?, UnsafeMutablePointer<RECT>?) -> BOOL
-    typealias SetFilter = @convention(c) (HWND?, DWORD, Int32, UnsafeMutablePointer<HWND?>?) -> BOOL
+    typealias Lifecycle = @convention(c) () -> Int32
+    typealias Matrix = @convention(c) (HWND?, UnsafeMutablePointer<Float>?) -> Int32
+    typealias SetSource = @convention(c) (HWND?, RECT) -> Int32
+    typealias GetSource = @convention(c) (HWND?, UnsafeMutablePointer<RECT>?) -> Int32
+    typealias SetFilter = @convention(c) (HWND?, DWORD, Int32, UnsafeMutablePointer<HWND?>?) -> Int32
 
     private let module: HMODULE
     private let uninitialize: Lifecycle
