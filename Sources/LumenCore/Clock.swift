@@ -1,5 +1,9 @@
 import Foundation
+#if os(Windows)
+import WinSDK
+#else
 import Darwin
+#endif
 
 /// Clock abstraction for deterministic, monotonic time progression in LumenCore.
 public protocol LumenClock: AnyObject {
@@ -11,24 +15,32 @@ public protocol LumenClock: AnyObject {
     var calendar: Calendar { get }
 }
 
-/// Production clock backed by `mach_continuous_time()` and `Date()`.
+/// Production clock backed by the platform's monotonic boot clock and `Date()`.
 public final class SystemLumenClock: LumenClock {
+    #if !os(Windows)
     private let timebaseNumer: UInt64
     private let timebaseDenom: UInt64
+    #endif
     public let calendar: Calendar
 
     public init(calendar: Calendar = .current) {
+        #if !os(Windows)
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
         self.timebaseNumer = UInt64(info.numer)
         self.timebaseDenom = UInt64(max(1, info.denom))
+        #endif
         self.calendar = calendar
     }
 
     public var monotonicSeconds: Double {
+        #if os(Windows)
+        return Double(GetTickCount64()) / 1_000
+        #else
         let ticks = mach_continuous_time()
         let nanos = (Double(ticks) * Double(timebaseNumer)) / Double(timebaseDenom)
         return nanos / 1_000_000_000.0
+        #endif
     }
 
     public var currentDate: Date {

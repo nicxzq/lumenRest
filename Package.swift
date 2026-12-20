@@ -1,6 +1,38 @@
 // swift-tools-version: 5.7
 import PackageDescription
 
+#if os(Windows)
+let package = Package(
+    name: "LumenRest",
+    products: [
+        .library(name: "LumenCore", targets: ["LumenCore"]),
+        .executable(name: "CoreChecks", targets: ["CoreChecks"]),
+        .executable(name: "LumenWindows", targets: ["LumenWindows"])
+    ],
+    targets: [
+        .target(name: "LumenCore"),
+        .executableTarget(name: "CoreChecks", dependencies: ["LumenCore"]),
+        .target(name: "LumenWindowsAudio", linkerSettings: [.linkedLibrary("ole32"), .linkedLibrary("advapi32")]),
+        .target(name: "LumenWindowsLocation", linkerSettings: [.linkedLibrary("runtimeobject")]),
+        .target(name: "LumenWindowsImages", linkerSettings: [
+            .linkedLibrary("ole32"), .linkedLibrary("windowscodecs"), .linkedLibrary("gdi32"),
+            .linkedLibrary("user32")
+        ]),
+        .executableTarget(
+            name: "LumenWindows",
+            dependencies: ["LumenCore", "LumenWindowsAudio", "LumenWindowsLocation", "LumenWindowsImages"],
+            exclude: ["README.md"],
+            linkerSettings: [
+                .linkedLibrary("user32"), .linkedLibrary("gdi32"),
+                .linkedLibrary("shell32"), .linkedLibrary("advapi32"),
+                .linkedLibrary("comdlg32"),
+                .unsafeFlags(["-Xlinker", "/SUBSYSTEM:WINDOWS", "-Xlinker", "/ENTRY:mainCRTStartup"])
+            ]
+        )
+    ],
+    cxxLanguageStandard: .cxx17
+)
+#else
 let package = Package(
     name: "LumenRest",
     platforms: [
@@ -69,3 +101,4 @@ let package = Package(
         )
     ]
 )
+#endif

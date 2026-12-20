@@ -132,6 +132,7 @@ public struct LumenSettings: Codable, Equatable {
         "com.blackmagic-design.DaVinciResolveAppStore"
     ]
 
+    public var useSolarSchedule: Bool?
     public var eyeShieldConfig: EyeShieldConfig
     public var preset: RhythmPreset
     public var blinkConfig: BlinkConfig
@@ -205,6 +206,7 @@ public struct LumenSettings: Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        useSolarSchedule = try values.decodeIfPresent(Bool.self, forKey: .useSolarSchedule)
         let defaults = LumenSettings()
         eyeShieldConfig = try values.decodeIfPresent(EyeShieldConfig.self, forKey: .eyeShieldConfig) ?? defaults.eyeShieldConfig
         preset = try values.decodeIfPresent(RhythmPreset.self, forKey: .preset) ?? defaults.preset
@@ -265,10 +267,11 @@ public struct LumenSettings: Codable, Equatable {
     }
 
     public mutating func applyEyeShieldScheduleKind(_ index: Int, fallbackManual: (kelvin: Int, brightness: Double)) {
+        useSolarSchedule = index == 3 ? true : nil
         switch index {
         case 0:
             eyeShieldConfig.mode = wakeUpAnchorSchedule.mode
-        case 1:
+        case 1, 3:
             eyeShieldConfig.mode = timedSchedule.mode
         default:
             eyeShieldConfig.mode = .manual(kelvin: fallbackManual.kelvin, brightness: fallbackManual.brightness)

@@ -1,7 +1,11 @@
-import Darwin
 import Foundation
 import LumenCore
+#if os(Windows)
+import ucrt
+#else
+import Darwin
 import LumenDisplay
+#endif
 #if canImport(LumenInstanceLock)
 import LumenInstanceLock
 #endif
@@ -556,7 +560,6 @@ func testSettingsAndDisplayMath() {
         statusBarMode: .ringOnly,
         yieldToNightShift: true
     )
-    let calibration = DisplayCalibrationOffset(kelvinDelta: -500, brightnessScale: 0.1)
     do {
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
@@ -570,13 +573,18 @@ func testSettingsAndDisplayMath() {
         let legacy = try decoder.decode(LumenSettings.self, from: JSONSerialization.data(withJSONObject: oldSettings))
         check(legacy.statusBarMode == .ringAndCountdown, "Legacy settings default to ring and countdown")
         check(!legacy.yieldToNightShift, "Legacy settings do not yield to Night Shift by default")
+        #if canImport(LumenDisplay)
+        let calibration = DisplayCalibrationOffset(kelvinDelta: -500, brightnessScale: 0.1)
         let uuid = UUID()
         let calibrations = [uuid: calibration]
         let restored = try decoder.decode([UUID: DisplayCalibrationOffset].self, from: encoder.encode(calibrations))
         check(restored == calibrations, "Per-display calibration JSON round-trip")
+        #endif
     } catch {
         check(false, "Settings or display calibration JSON round-trip threw: \(error)")
     }
+    #if canImport(LumenDisplay)
+    let calibration = DisplayCalibrationOffset(kelvinDelta: -500, brightnessScale: 0.1)
     let identity = GammaLUT.make(kelvin: 6500, brightness: 1)
     check(identity.red.count == 256 && identity.green.count == 256 && identity.blue.count == 256, "LUT uses 256 samples per channel")
     check(identity.red == identity.green && identity.green == identity.blue, "Neutral LUT shares one ramp across channels")
@@ -593,6 +601,7 @@ func testSettingsAndDisplayMath() {
     check(zip(warmed.blue, warmed.blue.dropFirst()).allSatisfy { $0 <= $1 }, "Warm LUT is monotonically increasing")
     check(DisplayCalibrationOffset(kelvinDelta: .max).adjusted(kelvin: .max, brightness: 1).kelvin == 6500,
           "Extreme positive calibration clamps without overflow")
+    #endif
 }
 
 func testPhase3Settings() {
@@ -685,6 +694,7 @@ func testLaunchAgentSpec() {
         check(false, "LaunchAgent plist checks threw: \(error)")
     }
 
+    #if os(macOS)
     let fileManager = FileManager.default
     let home = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     let userApplications = home.appendingPathComponent("Applications", isDirectory: true)
@@ -758,6 +768,7 @@ func testLaunchAgentSpec() {
     } catch {
         check(false, "LaunchAgent executable resolution checks threw: \(error)")
     }
+    #endif
 }
 
 // MARK: - Phase 4 Checks
@@ -804,6 +815,7 @@ func testWallpaperSizing() {
           == 640, "Wallpaper sizing uses the longest side and a 640-pixel screen floor")
 }
 
+#if os(macOS)
 func testSingleInstanceLock() {
     let files = FileManager.default
     let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -827,6 +839,7 @@ func testSingleInstanceLock() {
     check(next != nil, "Another instance acquires the lock after release")
     if let next = next { Darwin.close(next) }
 }
+#endif
 
 // MARK: - Run All Checks
 
@@ -841,7 +854,31 @@ testPhase3Settings()
 testLaunchAgentSpec()
 testPhase4SettingsAndLanguage()
 testWallpaperSizing()
+#if os(macOS)
 testSingleInstanceLock()
+#endif
+
+do {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Asia/Hong_Kong")!
+    let date = calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 12))!
+    let times = SolarSchedule.times(at: date, calendar: calendar, latitude: 22.32, longitude: 114.17)
+    check(times.map { (415...425).contains($0.sunrise) && (1058...1070).contains($0.sunset) } == true,
+          "Hong Kong winter sunrise and sunset are in local time")
+    check(SolarSchedule.times(at: date, calendar: calendar, latitude: 89, longitude: 0) == nil,
+          "Polar night has no sunrise or sunset")
+    var settings = LumenSettings()
+    let manual = (kelvin: 5000, brightness: 0.9)
+    settings.applyEyeShieldScheduleKind(3, fallbackManual: manual)
+    let saved = try JSONEncoder().encode(settings)
+    var restored = try JSONDecoder().decode(LumenSettings.self, from: saved)
+    check(restored.useSolarSchedule == true && restored.eyeShieldConfig.mode == restored.timedSchedule.mode,
+          "Solar mode persists with a fixed schedule fallback")
+    restored.applyEyeShieldScheduleKind(1, fallbackManual: manual)
+    check(restored.useSolarSchedule != true, "Fixed schedule disables solar mode")
+} catch {
+    check(false, "Solar settings checks threw: \(error)")
+}
 
 if failedChecks == 0 {
     print("CoreChecks PASSED: \(totalChecks)/\(totalChecks) assertions passed.")

@@ -1,0 +1,79 @@
+name: Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: tryswift/setup-swift@8878a700c23da36ceec2cc4951e23013277683eb # v1
+        with:
+          swift-version: '6.4.1'
+          windows-minimal: 'true'
+      - name: Build Windows targets
+        run: swift build --configuration release
+      - name: Check shared behavior
+        run: swift run --configuration release CoreChecks
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+      - name: Package Windows x64
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          ./scripts/package-windows.ps1 -InnoSetupCompiler $compiler
+      - name: Smoke-test packaged executable
+        run: |
+          $unpacked = Join-Path $env:RUNNER_TEMP 'LumenRest-portable-smoke'
+          Expand-Archive dist/LumenRest-windows-x64.zip -DestinationPath $unpacked
+          $oldPath = $env:Path
+          try {
+            $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+            $process = Start-Process -FilePath (Join-Path $unpacked 'LumenRest.exe') -ArgumentList '--launch-smoke' -PassThru
+            if (-not $process.WaitForExit(15000)) {
+              $process.Kill()
+              throw 'Packaged application did not complete the launch smoke test.'
+            }
+            if ($process.ExitCode -ne 0) {
+              throw "Packaged application launch failed with exit code $($process.ExitCode)."
+            }
+          } finally {
+            $env:Path = $oldPath
+          }
+      - name: Smoke-test installer
+        run: |
+          $installed = Join-Path $env:RUNNER_TEMP 'LumenRest-install-smoke'
+          $setup = Start-Process -FilePath 'dist/LumenRest-windows-x64-setup.exe' -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installed`""
+          ) -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Setup failed with exit code $($setup.ExitCode)." }
+          try {
+            $exe = Join-Path $installed 'LumenRest.exe'
+            $app = Start-Process -FilePath $exe -ArgumentList '--launch-smoke' -PassThru
+            if (-not $app.WaitForExit(15000)) {
+              $app.Kill()
+              throw 'Installed application did not complete the launch smoke test.'
+            }
+            if ($app.ExitCode -ne 0) { throw "Installed application exited with code $($app.ExitCode)." }
+          } finally {
+            $uninstaller = Join-Path $installed 'unins000.exe'
+            if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
+              $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+              if ($uninstall.ExitCode -ne 0) { throw "Uninstall failed with exit code $($uninstall.ExitCode)." }
+            }
+          }
+          if (Test-Path -LiteralPath (Join-Path $installed 'LumenRest.exe')) {
+            throw 'LumenRest.exe remained after uninstall.'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumenRest-windows-x64
+          path: |
+            dist/LumenRest-windows-x64.zip
+            dist/LumenRest-windows-x64-setup.exe
+          if-no-files-found: error
