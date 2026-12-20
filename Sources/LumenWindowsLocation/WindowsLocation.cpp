@@ -1,5 +1,6 @@
 #include "LumenWindowsLocation.h"
 
+#define NOMINMAX
 #include <windows.h>
 #include <asyncinfo.h>
 #include <roapi.h>
