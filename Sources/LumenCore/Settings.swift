@@ -149,6 +149,7 @@ public struct LumenSettings: Codable, Equatable {
     public var hasCompletedOnboarding: Bool
     public var breakBackgroundStyle: BreakBackgroundStyle
     public var customBreakImageFilename: String?
+    public var windowsBreakBackgroundMotionEnabled: Bool
     public var wakeUpAnchorSchedule: WakeUpAnchorSchedule {
         didSet {
             if case .wakeUpAnchor = eyeShieldConfig.mode {
@@ -182,7 +183,8 @@ public struct LumenSettings: Codable, Equatable {
         language: AppLanguage = .system,
         hasCompletedOnboarding: Bool = false,
         breakBackgroundStyle: BreakBackgroundStyle = .dynamicSky,
-        customBreakImageFilename: String? = nil
+        customBreakImageFilename: String? = nil,
+        windowsBreakBackgroundMotionEnabled: Bool = true
     ) {
         self.eyeShieldConfig = eyeShieldConfig
         self.preset = preset
@@ -202,6 +204,7 @@ public struct LumenSettings: Codable, Equatable {
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.breakBackgroundStyle = breakBackgroundStyle
         self.customBreakImageFilename = customBreakImageFilename
+        self.windowsBreakBackgroundMotionEnabled = windowsBreakBackgroundMotionEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -224,6 +227,8 @@ public struct LumenSettings: Codable, Equatable {
         breakBackgroundStyle = try values.decodeIfPresent(BreakBackgroundStyle.self, forKey: .breakBackgroundStyle)
             ?? defaults.breakBackgroundStyle
         customBreakImageFilename = try values.decodeIfPresent(String.self, forKey: .customBreakImageFilename)
+        windowsBreakBackgroundMotionEnabled = try values.decodeIfPresent(Bool.self, forKey: .windowsBreakBackgroundMotionEnabled)
+            ?? defaults.windowsBreakBackgroundMotionEnabled
         if values.contains(.hasCompletedOnboarding) {
             hasCompletedOnboarding = try values.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)
                 ?? defaults.hasCompletedOnboarding

@@ -5,7 +5,6 @@ import WinSDK
 private let preferencesClass = "LumenRest.Preferences"
 private let preferencesStyle = DWORD(WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN)
 private let preferencesExtendedStyle = DWORD(WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME)
-private let preferencesSelectPage = UINT(WM_APP) + 1
 // The dialog manager sends DM_GETDEFID and DM_SETDEFID to the settings window.
 private let getDefaultButton = UINT(WM_USER)
 private let setDefaultButton = UINT(WM_USER) + 1
@@ -26,7 +25,7 @@ final class WindowsPreferences {
     }
 
     private enum Command: Int32 {
-        case save = 1, cancel = 2, back = 101, page = 100
+        case save = 1, cancel = 2, sidebar = 100, back = 101, wallpaperPreview = 102, wallpaperMotion = 103
     }
 
     private struct FieldError: Error {
@@ -50,7 +49,12 @@ final class WindowsPreferences {
     private var row: Int32 = 0
     private var rowHeight: Int32 = 0
     private var currentPage: Page = .rhythm
-    private var pageSelector: HWND?
+    private var sidebar: HWND?
+    private var setupHeading: HWND?
+    private let wallpaper = WindowsWallpaper()
+    private var backdropChoice: HWND?
+    private var backdropPreview: HWND?
+    private var backdropStyles: [BreakBackgroundStyle] = []
     private var firstChoice: HWND?
     private var controls: [HWND] = []
     private var fields: [Field] = []
@@ -119,21 +123,22 @@ final class WindowsPreferences {
         dpi = max(96, Int32(GetDpiForWindow(window)))
         frameWindow(window, work: work, origin: nil)
         updateFont()
-        guard buildPage(focusSelector: visible) else { close(); return false }
+        guard buildPage() else { close(); return false }
         guard visible else { return true }
         ShowWindow(window, SW_SHOWNORMAL)
         SetForegroundWindow(window)
         if guidedSetup, let first = GetNextDlgTabItem(window, nil, false) {
             SetFocus(first)
-        } else if let selector = pageSelector {
-            SetFocus(selector)
+        } else if let sidebar = sidebar {
+            SetFocus(sidebar)
         }
         return true
     }
 
     func runSmoke(owner: HWND) -> Bool {
         defer { close() }
-        let defaults = LumenSettings()
+        var defaults = LumenSettings()
+        defaults.customBreakImageFilename = "wallpaper-00000000-0000-0000-0000-000000000001"
         var saved: LumenSettings?
         guard show(settings: defaults, owner: owner, guidedSetup: true, visible: false,
                    onSave: { saved = $0 }), let guided = window else { return false }
@@ -141,16 +146,53 @@ final class WindowsPreferences {
             _ = SendMessageW(guided, UINT(WM_COMMAND), WPARAM(action.rawValue), 0)
         }
         guard saved?.hasCompletedOnboarding == true, !isOpen,
-              show(settings: defaults, owner: owner, visible: false, onSave: { saved = $0 }) else { return false }
+              show(settings: defaults, owner: owner, visible: false, onSave: { saved = $0 }),
+              let detailed = window, let sidebar = sidebar else { return false }
         saved = nil
-        for page in Page.allCases.dropFirst() {
-            guard let selector = pageSelector, isOpen else { return false }
-            _ = SendMessageW(selector, UINT(CB_SETCURSEL), WPARAM(page.rawValue), 0)
-            selectPage()
-            guard currentPage == page else { return false }
+        guard SendMessageW(sidebar, UINT(LB_GETCOUNT), 0, 0) == LRESULT(Page.allCases.count) else { return false }
+        func navigate(_ page: Page) -> Bool {
+            _ = SendMessageW(sidebar, UINT(LB_SETCURSEL), WPARAM(page.rawValue), 0)
+            let command = WPARAM(Command.sidebar.rawValue) | (WPARAM(LBN_SELCHANGE) << 16)
+            _ = SendMessageW(detailed, UINT(WM_COMMAND), command, LPARAM(Int(bitPattern: sidebar)))
+            return self.sidebar == sidebar && currentPage == page
         }
-        close()
+        for page in Page.allCases.dropFirst() {
+            guard navigate(page) else { return false }
+        }
+        guard let choice = backdropChoice, let preview = backdropPreview,
+              let motion = GetDlgItem(detailed, Command.wallpaperMotion.rawValue),
+              let context = GetDC(preview) else { return false }
+        let paints = smokeWallpapers(choice: choice, preview: preview, context: context)
+        _ = ReleaseDC(preview, context)
+        guard paints else { return false }
+        _ = SendMessageW(choice, UINT(CB_SETCURSEL), WPARAM(1), 0)
+        _ = SendMessageW(motion, UINT(BM_SETCHECK), WPARAM(BST_UNCHECKED), 0)
+        guard navigate(.rhythm), navigate(.general), let restored = backdropChoice,
+              selection(restored) == 1, saved == nil else { return false }
+        _ = SendMessageW(detailed, UINT(WM_COMMAND), WPARAM(Command.save.rawValue), 0)
+        guard !isOpen, saved?.breakBackgroundStyle == .auroraWave, saved?.windowsBreakBackgroundMotionEnabled == false,
+              saved?.customBreakImageFilename == defaults.customBreakImageFilename else { return false }
+        saved = nil
+        guard show(settings: defaults, owner: owner, visible: false, onSave: { saved = $0 }),
+              let canceled = window else { return false }
+        _ = SendMessageW(canceled, UINT(WM_COMMAND), WPARAM(Command.cancel.rawValue), 0)
         return saved == nil && !isOpen
+    }
+
+    private func smokeWallpapers(choice: HWND, preview: HWND, context: HDC) -> Bool {
+        var frame = RECT()
+        GetClientRect(preview, &frame)
+        guard let buffer = CreateCompatibleDC(context) else { return false }
+        defer { DeleteDC(buffer) }
+        guard let bitmap = CreateCompatibleBitmap(context, frame.right, frame.bottom) else { return false }
+        defer { DeleteObject(bitmap) }
+        guard let prior = SelectObject(buffer, bitmap) else { return false }
+        defer { SelectObject(buffer, prior) }
+        for index in 0..<3 {
+            _ = SendMessageW(choice, UINT(CB_SETCURSEL), WPARAM(index), 0)
+            guard paintWallpaperPreview(in: buffer, frame: frame) else { return false }
+        }
+        return true
     }
 
     func close() {
@@ -180,7 +222,12 @@ final class WindowsPreferences {
             controls.removeAll()
             placements.removeAll()
             fields.removeAll()
-            pageSelector = nil
+            sidebar = nil
+            setupHeading = nil
+            backdropChoice = nil
+            backdropPreview = nil
+            backdropStyles.removeAll()
+            wallpaper.clear()
             firstChoice = nil
             onSave = nil
             if let font = font { DeleteObject(font) }
@@ -198,19 +245,26 @@ final class WindowsPreferences {
             return LRESULT((UInt32(DC_HASDEFID) << 16) | UInt32(Command.save.rawValue))
         case setDefaultButton:
             return 1
-        case preferencesSelectPage:
-            selectPage()
+        case UINT(WM_DRAWITEM):
+            guard let item = UnsafePointer<DRAWITEMSTRUCT>(bitPattern: Int(lParam))?.pointee,
+                  item.CtlID == UINT(Command.wallpaperPreview.rawValue), let context = item.hDC else { return nil }
+            if !paintWallpaperPreview(in: context, frame: item.rcItem) {
+                var frame = item.rcItem
+                FillRect(context, &frame, GetSysColorBrush(Int32(COLOR_BTNFACE)))
+            }
+            return 1
         case UINT(WM_COMMAND):
             let id = Int32(wParam & 0xFFFF)
             let notification = Int32((wParam >> 16) & 0xFFFF)
             if id == Command.cancel.rawValue { close() }
             else if id == Command.save.rawValue { save() }
             else if id == Command.back.rawValue, let step = setupStep, step > 0 { moveSetup(to: step - 1) }
-            else if notification == Int32(CBN_SELCHANGE), id == Command.page.rawValue {
-                // Let the combo finish processing its selection before rebuilding the page.
-                PostMessageW(window, preferencesSelectPage, 0, 0)
+            else if id == Command.sidebar.rawValue, notification == Int32(LBN_SELCHANGE) {
+                selectPage()
+            } else if notification == Int32(CBN_SELCHANGE) {
+                refreshEnabledFields()
+                if let preview = backdropPreview { InvalidateRect(preview, nil, true) }
             }
-            else if notification == Int32(CBN_SELCHANGE) { refreshEnabledFields() }
         default:
             return nil
         }
@@ -222,7 +276,7 @@ final class WindowsPreferences {
     private func scaled(_ units: Int32) -> Int32 { MulDiv(units, dpi, 96) }
 
     private func frameWindow(_ window: HWND, work: RECT?, origin: POINT?) {
-        var rect = RECT(left: 0, top: 0, right: scaled(552), bottom: scaled(382))
+        var rect = RECT(left: 0, top: 0, right: scaled(setupStep == nil ? 752 : 552), bottom: scaled(382))
         AdjustWindowRectExForDpi(&rect, preferencesStyle, false, preferencesExtendedStyle, UINT(dpi))
         var width = rect.right - rect.left
         var height = rect.bottom - rect.top
@@ -253,15 +307,23 @@ final class WindowsPreferences {
         GetClientRect(window, &client)
         contentWidth = MulDiv(client.right, 96, dpi)
         let height = MulDiv(client.bottom, 96, dpi)
-        rowHeight = min(35, max(26, (height - 91) / 8))
+        let sidebarWidth = sidebar == nil ? 0 : min(194, max(108, contentWidth / 4))
+        let contentTop: Int32 = setupStep == nil ? 16 : 48
+        rowHeight = min(35, max(26, (height - contentTop - 43) / 8))
         for item in placements {
+            if item.control == sidebar {
+                MoveWindow(item.control, scaled(12), scaled(12), scaled(sidebarWidth - 20),
+                           scaled(max(1, height - 24)), true)
+                continue
+            }
             let y: Int32
-            if item.control == pageSelector { y = 12 }
+            if item.control == setupHeading { y = 12 }
             else if item.y < 0 { y = height + item.y }
-            else { y = 48 + item.y * rowHeight }
-            let x = item.x < 0 ? contentWidth + item.x : item.x
-            let width = item.width <= 0 ? contentWidth - x + item.width : item.width
-            MoveWindow(item.control, scaled(x), scaled(y), scaled(max(1, width)), scaled(item.height), true)
+            else { y = contentTop + item.y * rowHeight }
+            let x = item.x < 0 ? contentWidth + item.x : sidebarWidth + item.x
+            let width = item.width <= 0 ? contentWidth - x + item.width : min(item.width, contentWidth - x - 12)
+            let itemHeight = item.control == backdropPreview ? min(item.height, 2 * rowHeight - 3) : item.height
+            MoveWindow(item.control, scaled(x), scaled(y), scaled(max(1, width)), scaled(itemHeight), true)
         }
         InvalidateRect(window, nil, true)
     }
@@ -297,13 +359,16 @@ final class WindowsPreferences {
         return control
     }
 
-    private func buildPage(focusSelector: Bool) -> Bool {
-        let old = controls
-        controls.removeAll()
-        placements.removeAll()
+    private func buildPage() -> Bool {
+        let old = controls.filter { $0 != sidebar }
+        controls.removeAll { $0 != sidebar }
+        placements.removeAll { $0.control != sidebar }
         fields.removeAll()
         firstChoice = nil
-        pageSelector = nil
+        setupHeading = nil
+        backdropChoice = nil
+        backdropPreview = nil
+        backdropStyles.removeAll()
         for control in old { DestroyWindow(control) }
         row = 0
         creatingControlsFailed = false
@@ -312,18 +377,23 @@ final class WindowsPreferences {
             let titles = [tr("Choose a focus rhythm", "选择专注节律"),
                           tr("Set the eye shield", "设置护眼滤镜"),
                           tr("Review general preferences", "确认常规偏好")]
-            pageSelector = create("STATIC", "\(step + 1)/\(setupPages.count)  \(titles[step])", DWORD(SS_NOPREFIX),
+            setupHeading = create("STATIC", "\(step + 1)/\(setupPages.count)  \(titles[step])", DWORD(SS_NOPREFIX),
                                   x: 16, y: 0, width: -16, height: 24)
-        } else {
-            pageSelector = combo(
-                [tr("Focus rhythm", "专注节律"), tr("Blink and idle", "眨眼与离席"),
-                 tr("Break policy", "休息策略"), tr("Eye shield", "护眼滤镜"),
-                 tr("Wake-up schedule", "起床时间计划"), tr("Timed and solar schedules", "定时与日出日落计划"),
-                 tr("App exclusions", "应用白名单"), tr("Display and general", "显示与常规")],
-                selected: currentPage.rawValue, x: 16, y: 0, id: Command.page.rawValue
-            )
+        } else if sidebar == nil {
+            guard let control = create("LISTBOX", "", DWORD(WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT),
+                                       x: 0, y: 0, width: 0, height: 0, id: Command.sidebar.rawValue,
+                                       extended: DWORD(WS_EX_CLIENTEDGE)) else { return false }
+            sidebar = control
+            let names = [tr("Focus rhythm", "专注节律"), tr("Blink and idle", "眨眼与离席"),
+                         tr("Break policy", "休息策略"), tr("Eye shield", "护眼滤镜"),
+                         tr("Wake-up schedule", "起床时间计划"), tr("Timed and solar", "定时与日出日落"),
+                         tr("App exclusions", "应用白名单"), tr("Display and general", "显示与常规")]
+            for name in names {
+                let result = wide(name) { SendMessageW(control, UINT(LB_ADDSTRING), 0, LPARAM(Int(bitPattern: $0))) }
+                if result < 0 { return false }
+            }
+            _ = SendMessageW(control, UINT(LB_SETCURSEL), WPARAM(currentPage.rawValue), 0)
         }
-        // The page selector is pinned to the top, independently of the page's rows.
         switch currentPage {
         case .rhythm: rhythmPage()
         case .reminders: remindersPage()
@@ -346,13 +416,12 @@ final class WindowsPreferences {
                    x: -102, y: -42, width: 86, height: 28, id: Command.cancel.rawValue)
         relayout()
         refreshEnabledFields()
-        if focusSelector, let selector = pageSelector { SetFocus(selector) }
         return !creatingControlsFailed
     }
 
-    private func combo(_ items: [String], selected: Int, x: Int32, y: Int32, id: Int32? = nil) -> HWND? {
+    private func combo(_ items: [String], selected: Int, x: Int32, y: Int32) -> HWND? {
         guard let control = create("COMBOBOX", "", DWORD(WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST),
-                                   x: x, y: y, width: -16, height: 240, id: id) else { return nil }
+                                   x: x, y: y, width: -16, height: 240) else { return nil }
         for item in items {
             let result = wide(item) {
                 SendMessageW(control, UINT(CB_ADDSTRING), 0, LPARAM(Int(bitPattern: $0)))
@@ -391,14 +460,16 @@ final class WindowsPreferences {
     }
 
     private func selectPage() {
-        guard let selector = pageSelector, let page = Page(rawValue: selection(selector)), page != currentPage else { return }
+        guard let sidebar = sidebar,
+              let page = Page(rawValue: Int(SendMessageW(sidebar, UINT(LB_GETCURSEL), 0, 0))),
+              page != currentPage else { return }
         guard let next = collect() else {
-            SendMessageW(selector, UINT(CB_SETCURSEL), WPARAM(currentPage.rawValue), 0)
+            SendMessageW(sidebar, UINT(LB_SETCURSEL), WPARAM(currentPage.rawValue), 0)
             return
         }
         draft = next
         currentPage = page
-        if !buildPage(focusSelector: true) {
+        if !buildPage() {
             showError(tr("Could not open the settings page.", "无法打开设置页面。"))
             close()
         }
@@ -424,7 +495,7 @@ final class WindowsPreferences {
         draft = next
         setupStep = step
         currentPage = setupPages[step]
-        if !buildPage(focusSelector: false) {
+        if !buildPage() {
             showError(tr("Could not open the setup step.", "无法打开引导步骤。"))
             close()
         } else if let window = window, let first = GetNextDlgTabItem(window, nil, false) {
@@ -449,26 +520,28 @@ final class WindowsPreferences {
         row += 1
     }
 
-    private func toggle(_ title: String, _ key: WritableKeyPath<LumenSettings, Bool>) {
+    private func toggle(_ title: String, _ key: WritableKeyPath<LumenSettings, Bool>, id: Command? = nil) {
         defer { row += 1 }
         guard let control = create("BUTTON", title, DWORD(WS_TABSTOP | BS_AUTOCHECKBOX),
-                                   x: 16, y: row, width: -16, height: 25) else { return }
+                                   x: 16, y: row, width: -16, height: 25, id: id?.rawValue) else { return }
         SendMessageW(control, UINT(BM_SETCHECK), WPARAM(draft[keyPath: key] ? BST_CHECKED : BST_UNCHECKED), 0)
         fields.append(Field(control: control, requiredChoice: nil) { next in
             next[keyPath: key] = SendMessageW(control, UINT(BM_GETCHECK), 0, 0) == LRESULT(BST_CHECKED)
         })
     }
 
+    @discardableResult
     private func choice(_ title: String, _ items: [String], selected: Int,
-                        apply: @escaping (inout LumenSettings, Int) -> Void) {
+                        apply: @escaping (inout LumenSettings, Int) -> Void) -> HWND? {
         defer { row += 1 }
         label(title, y: row)
-        guard let control = combo(items, selected: selected, x: 250, y: row) else { return }
+        guard let control = combo(items, selected: selected, x: 250, y: row) else { return nil }
         if firstChoice == nil { firstChoice = control }
         fields.append(Field(control: control, requiredChoice: nil) { [unowned self] next in
             let index = self.selection(control)
             if items.indices.contains(index), index != selected { apply(&next, index) }
         })
+        return control
     }
 
     private func edit(_ title: String, initial: String, rows: Int32 = 1, requiredChoice: Int? = nil,
@@ -603,7 +676,7 @@ final class WindowsPreferences {
         }
         let hold: Double
         if case .enforced(let seconds) = mode { hold = seconds } else { hold = 5 }
-        number(tr("Hold Esc to exit (seconds)", "长按 Esc 退出（秒）"), hold, 1...60, requiredChoice: 1) {
+        number(tr("Hold to exit (seconds)", "长按退出（秒）"), hold, 1...60, requiredChoice: 1) {
             $0.arbiterConfig.enforcementMode = .enforced(escapeHoldSeconds: $1)
         }
         let policies: [FullscreenPolicy] = [.overlayThrough, .cornerHUDForExcluded, .deferForExcluded]
@@ -745,11 +818,22 @@ final class WindowsPreferences {
             backgrounds.append(.customImage)
             backgroundNames.append(tr("Custom image", "自定义图片"))
         }
-        choice(tr("Break backdrop", "休息背景"), backgroundNames,
-               selected: backgrounds.firstIndex(of: draft.breakBackgroundStyle) ?? 0) {
+        backdropStyles = backgrounds
+        backdropChoice = choice(tr("Break backdrop", "休息背景"), backgroundNames,
+                                selected: backgrounds.firstIndex(of: draft.breakBackgroundStyle) ?? 0) {
             $0.breakBackgroundStyle = backgrounds[$1]
         }
-        note(tr("Language changes appear the next time you open Settings.",
-                "语言变更将在下次打开设置时显示。"))
+        toggle(tr("Animate built-in wallpapers", "内置壁纸使用呼吸动画"), \.windowsBreakBackgroundMotionEnabled,
+               id: .wallpaperMotion)
+        backdropPreview = create("STATIC", tr("Backdrop preview", "壁纸预览"), DWORD(SS_OWNERDRAW),
+                                 x: 250, y: row, width: 120, height: 66, id: Command.wallpaperPreview.rawValue)
+    }
+
+    @discardableResult
+    private func paintWallpaperPreview(in context: HDC, frame: RECT) -> Bool {
+        guard let choice = backdropChoice else { return false }
+        let index = selection(choice)
+        guard backdropStyles.indices.contains(index), backdropStyles[index] != .customImage else { return false }
+        return wallpaper.paint(backdropStyles[index], in: context, frame: frame)
     }
 }

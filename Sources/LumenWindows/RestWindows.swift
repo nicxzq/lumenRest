@@ -19,31 +19,41 @@ struct RestContent: Equatable {
     var backdrop: BreakBackgroundStyle = .dynamicSky
     var backdropPath: String?
     var breathExpansion: Double?
+    var backgroundMotion = false
+    var chineseLabels = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.layout == rhs.layout && lhs.title == rhs.title && lhs.detail == rhs.detail
             && lhs.urgent == rhs.urgent && lhs.holdSeconds == rhs.holdSeconds
             && lhs.backdrop == rhs.backdrop && lhs.backdropPath == rhs.backdropPath
-            && lhs.breathExpansion == rhs.breathExpansion
+            && lhs.breathExpansion == rhs.breathExpansion && lhs.backgroundMotion == rhs.backgroundMotion
+            && lhs.chineseLabels == rhs.chineseLabels
             && lhs.actions.elementsEqual(rhs.actions) { $0.0 == $1.0 && $0.1 == $1.1 }
     }
 }
 
-private func rgb(_ red: Int, _ green: Int, _ blue: Int) -> COLORREF {
-    COLORREF(red | (green << 8) | (blue << 16))
-}
-
 final class RestWindows {
+    static let holdTimer: UINT_PTR = 1
+    static let wallpaperTimer: UINT_PTR = 2
+
     private struct Panel {
         let window: HWND
         var interactive: Bool
     }
 
+    private struct Press {
+        let window: HWND
+        let action: RestAction
+        let started: Double
+        var elapsed = 0.0
+    }
+
     private var panels: [Panel] = []
+    private let wallpaper = WindowsWallpaper()
     private var backdropPath: String?
     private var backdropBitmap: HBITMAP?
     private var content: RestContent?
-    private var pressed: (window: HWND, action: RestAction, started: Double)?
+    private var pressed: Press?
     private let instance: HINSTANCE
     var onAction: ((RestAction, Double) -> Void)?
 
@@ -63,6 +73,8 @@ final class RestWindows {
         let needsWindows = panels.isEmpty
         guard next != content || rebuild || needsWindows else { return }
         let backgroundChanged = next.backdrop != content?.backdrop || next.backdropPath != content?.backdropPath
+        let motionChanged = next.backgroundMotion != content?.backgroundMotion
+        if next.holdSeconds != content?.holdSeconds { cancelPress() }
         content = next
         if needsWindows {
             createPanels(for: next.layout)
@@ -71,7 +83,13 @@ final class RestWindows {
                                  UINT(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW))
             }
         }
-        for panel in panels where panel.interactive || next.layout == .blink || backgroundChanged || needsWindows {
+        if motionChanged || needsWindows {
+            for panel in panels {
+                if next.backgroundMotion { _ = SetTimer(panel.window, Self.wallpaperTimer, 80, nil) }
+                else { _ = KillTimer(panel.window, Self.wallpaperTimer) }
+            }
+        }
+        for panel in panels where panel.interactive || next.layout == .blink || backgroundChanged || motionChanged || needsWindows {
             InvalidateRect(panel.window, nil, false)
         }
     }
@@ -79,6 +97,7 @@ final class RestWindows {
     func close() {
         cancelPress()
         releaseBackdrop()
+        wallpaper.clear()
         let old = panels
         panels.removeAll()
         content = nil
@@ -164,48 +183,127 @@ final class RestWindows {
 
     func beginPress(_ window: HWND, point: POINT, now: Double) {
         guard let action = hit(window, at: point) else { return }
-        pressed = (window, action, now)
+        cancelPress()
         SetCapture(window)
+        guard GetCapture() == window else { return }
+        pressed = Press(window: window, action: action, started: now)
+        if action == .escape {
+            var tracking = TRACKMOUSEEVENT(cbSize: DWORD(MemoryLayout<TRACKMOUSEEVENT>.size),
+                                           dwFlags: DWORD(TME_LEAVE), hwndTrack: window, dwHoverTime: 0)
+            _ = TrackMouseEvent(&tracking)
+            _ = SetTimer(window, Self.holdTimer, 33, nil)
+            invalidateEscapeButton(window)
+        }
     }
 
-    func endPress(_ window: HWND, point: POINT) {
-        guard let press = pressed, press.window == window else { return }
+    func movePress(_ window: HWND, point: POINT) {
+        guard pressed?.window == window, pressed?.action == .escape,
+              hit(window, at: point) != .escape else { return }
+        cancelPress()
+    }
+
+    func leavePress(_ window: HWND) {
+        if pressed?.action == .escape { cancelPress(in: window) }
+    }
+
+    func endPress(_ window: HWND, point: POINT, now: Double) {
+        guard let press = pressed, press.window == window, GetCapture() == window else {
+            cancelPress(in: window)
+            return
+        }
         let action = hit(window, at: point)
         cancelPress()
-        if action == press.action && action != .escape { onAction?(press.action, 0) }
+        guard action == press.action else { return }
+        if action != .escape { onAction?(press.action, 0) }
+        else if let hold = content?.holdSeconds, now - press.started >= hold {
+            onAction?(.escape, now - press.started)
+        }
     }
 
     func checkPress(now: Double) {
         guard let press = pressed, press.action == .escape, let hold = content?.holdSeconds else { return }
         var cursor = POINT()
-        guard GetAsyncKeyState(VK_LBUTTON) < 0, GetCursorPos(&cursor),
+        let button = GetSystemMetrics(SM_SWAPBUTTON) == 0 ? VK_LBUTTON : VK_RBUTTON
+        guard GetCapture() == press.window, GetAsyncKeyState(button) < 0, GetCursorPos(&cursor),
               ScreenToClient(press.window, &cursor),
               hit(press.window, at: cursor) == .escape
-        else { cancelPress(); return }
+        else {
+            cancelPress()
+            return
+        }
         let elapsed = now - press.started
         if elapsed >= hold {
             cancelPress()
             onAction?(.escape, elapsed)
+        } else {
+            pressed?.elapsed = elapsed
+            invalidateEscapeButton(press.window)
         }
     }
 
-    func cancelPress() {
-        guard let press = pressed else { return }
+    func cancelPress(in window: HWND? = nil) {
+        guard let press = pressed, window == nil || window == press.window else { return }
         pressed = nil
+        if press.action == .escape {
+            _ = KillTimer(press.window, Self.holdTimer)
+            invalidateEscapeButton(press.window)
+        }
         if GetCapture() == press.window { ReleaseCapture() }
     }
 
-    func paint(_ window: HWND) {
+    private func invalidateEscapeButton(_ window: HWND) {
+        guard let content = content, let index = content.actions.firstIndex(where: { $0.0 == .escape }) else { return }
+        var frame = RECT()
+        GetClientRect(window, &frame)
+        var area = buttons(in: frame, scale: dpi(for: window), count: content.actions.count)[index]
+        InvalidateRect(window, &area, false)
+    }
+
+    func animateBackdrop(_ window: HWND) {
+        guard content?.backgroundMotion == true, owns(window) else { return }
+        InvalidateRect(window, nil, false)
+    }
+
+    func paint(_ window: HWND, now: Double) {
         var paint = PAINTSTRUCT()
         guard let context = BeginPaint(window, &paint) else { return }
         defer { EndPaint(window, &paint) }
         guard let panel = panels.first(where: { $0.window == window }), let content = content else { return }
+        let dirty = paint.rcPaint
+        let width = dirty.right - dirty.left
+        let height = dirty.bottom - dirty.top
+        guard width > 0, height > 0 else { return }
+        // Compose the dirty rectangle offscreen so background motion never flashes over the controls.
+        if let buffer = CreateCompatibleDC(context) {
+            defer { DeleteDC(buffer) }
+            if let bitmap = CreateCompatibleBitmap(context, width, height) {
+                defer { DeleteObject(bitmap) }
+                if let prior = SelectObject(buffer, bitmap) {
+                    defer { SelectObject(buffer, prior) }
+                    _ = SetViewportOrgEx(buffer, -dirty.left, -dirty.top, nil)
+                    paintContent(content, panel: panel, in: buffer, now: now)
+                    if BitBlt(context, dirty.left, dirty.top, width, height, buffer,
+                              dirty.left, dirty.top, DWORD(SRCCOPY)) { return }
+                }
+            }
+        }
+        paintContent(content, panel: panel, in: context, now: now)
+    }
+
+    private func paintContent(_ content: RestContent, panel: Panel, in context: HDC, now: Double) {
+        let window = panel.window
         var frame = RECT()
         GetClientRect(window, &frame)
         let dpi = dpi(for: window)
         let height = frame.bottom
-        if !paintCustomBackdrop(content, in: context, frame: frame) {
-            paintBackdrop(content.backdrop, in: context, frame: frame)
+        if content.layout != .full {
+            paintCompactBackdrop(in: context, frame: frame)
+        } else if !paintCustomBackdrop(content, in: context, frame: frame) {
+            let style: BreakBackgroundStyle = content.backdrop == .customImage ? .dynamicSky : content.backdrop
+            let zoom = content.backgroundMotion ? 1 + 0.014 * (1 - cos(now * Double.pi / 5)) : 1
+            if !wallpaper.paint(style, in: context, frame: frame, zoom: zoom) {
+                fillRect(context, frame, rgb(22, 29, 51))
+            }
         }
         guard panel.interactive || content.layout == .blink else { return }
         SetBkMode(context, TRANSPARENT)
@@ -226,8 +324,28 @@ final class RestWindows {
              rect: RECT(left: 8, top: top + titleHeight, right: frame.right - 8, bottom: top + titleHeight + detailHeight),
              pointSize: detailSize * dpi / 96, color: rgb(226, 235, 246))
         for (area, item) in zip(buttons(in: frame, scale: dpi, count: content.actions.count), content.actions) {
-            fill(context, area, rgb(71, 91, 118))
-            draw(item.1, in: context, rect: area, pointSize: 14 * dpi / 96, color: rgb(255, 255, 255))
+            fillRect(context, area, rgb(56, 72, 96))
+            var label = item.1
+            if item.0 == .escape, let hold = content.holdSeconds, let press = pressed,
+               press.window == window, press.action == .escape {
+                var progress = area
+                progress.right = area.left + Int32(Double(area.right - area.left) * min(1, max(0, press.elapsed / hold)))
+                fillRect(context, progress, rgb(32, 122, 113))
+                let seconds = Int(min(359_999, max(0, (hold - press.elapsed).rounded(.up))))
+                label = content.chineseLabels ? "还需 \(seconds) 秒" : "\(seconds)s remaining"
+            }
+            draw(label, in: context, rect: area, pointSize: 14 * dpi / 96, color: rgb(255, 255, 255))
+        }
+    }
+
+    private func paintCompactBackdrop(in context: HDC, frame: RECT) {
+        let hour = Calendar.current.component(.hour, from: Date())
+        let (red, green, blue) = hour < 7 || hour >= 19 ? (22, 29, 51) : (32, 53, 74)
+        for band in 0..<32 {
+            let offset = 23 * band / 31
+            let area = RECT(left: 0, top: frame.bottom * Int32(band) / 32,
+                            right: frame.right, bottom: frame.bottom * Int32(band + 1) / 32)
+            fillRect(context, area, rgb(red + offset, green + offset, blue + offset))
         }
     }
 
@@ -280,48 +398,7 @@ final class RestWindows {
         backdropPath = nil
     }
 
-    private func paintBackdrop(_ style: BreakBackgroundStyle, in context: HDC, frame: RECT) {
-        let width = frame.right
-        let height = frame.bottom
-        guard width > 0, height > 0 else { return }
-        let hour = Calendar.current.component(.hour, from: Date())
-        let night = hour < 7 || hour >= 19
-        let palettes: ((Int, Int, Int), (Int, Int, Int))
-        switch style {
-        case .auroraWave: palettes = ((16, 25, 49), (29, 100, 101))
-        case .starlightfield: palettes = ((10, 14, 32), (28, 39, 70))
-        case .minimalFlipClock: palettes = ((16, 18, 21), (24, 27, 33))
-        case .dynamicSky, .customImage:
-            palettes = night ? ((22, 29, 51), (45, 52, 74)) : ((32, 53, 74), (55, 76, 97))
-        }
-        let (start, end) = palettes
-        for band in 0..<32 {
-            let index = Int32(band)
-            let strip = RECT(left: 0, top: height * index / 32, right: width, bottom: height * (index + 1) / 32)
-            let progress = style == .auroraWave ? 31 - abs(31 - band * 2) : band
-            let color = rgb(start.0 + (end.0 - start.0) * progress / 31,
-                            start.1 + (end.1 - start.1) * progress / 31,
-                            start.2 + (end.2 - start.2) * progress / 31)
-            fill(context, strip, color)
-        }
-        if style == .starlightfield {
-            for star: Int32 in 0..<64 {
-                let x = width * ((star * 137 + 21) % 997) / 997
-                let y = height * ((star * 293 + 51) % 997) / 997
-                let size: Int32 = star % 7 == 0 ? 2 : 1
-                fill(context, RECT(left: x, top: y, right: x + size, bottom: y + size), rgb(164, 183, 218))
-            }
-        }
-    }
-
     private func dpi(for window: HWND) -> Int32 { max(96, Int32(GetDpiForWindow(window))) }
-
-    private func fill(_ context: HDC, _ area: RECT, _ color: COLORREF) {
-        guard let brush = CreateSolidBrush(color) else { return }
-        var rect = area
-        FillRect(context, &rect, brush)
-        DeleteObject(brush)
-    }
 
     private func draw(_ text: String, in context: HDC, rect: RECT, pointSize: Int32, color: COLORREF) {
         var bounds = rect

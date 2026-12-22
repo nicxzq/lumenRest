@@ -338,12 +338,16 @@ final class WindowsApp {
                     detail += "   ·   " + (inhale ? tr("Breathe in", "吸气") : tr("Breathe out", "呼气"))
                 }
             }
-            content = RestContent(layout: presentation == .cornerHUD ? .corner : .full,
+            let full = presentation != .cornerHUD
+            let backdrop = full ? settings.breakBackgroundStyle : .dynamicSky
+            content = RestContent(layout: full ? .full : .corner,
                                   title: title, detail: activeNotice ?? detail,
                                   urgent: presentation == .urgentFullOverlay, holdSeconds: hold, actions: actions,
-                                  backdrop: presentation == .cornerHUD ? .dynamicSky : settings.breakBackgroundStyle,
-                                  backdropPath: presentation == .cornerHUD ? nil : customBackdropPath,
-                                  breathExpansion: breathExpansion)
+                                  backdrop: backdrop, backdropPath: full ? customBackdropPath : nil,
+                                  breathExpansion: breathExpansion,
+                                  backgroundMotion: full && settings.windowsBreakBackgroundMotionEnabled
+                                      && backdrop.supportsWindowsBackgroundMotion,
+                                  chineseLabels: zh)
 
         default:
             lastEscape = -.infinity

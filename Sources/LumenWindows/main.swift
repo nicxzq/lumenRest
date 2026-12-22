@@ -77,13 +77,20 @@ let restProcedure: WNDPROC = { window, message, wParam, lParam in
     case UInt32(WM_DPICHANGED):
         if app.rest.owns(window) { app.displayChanged() }
     case UInt32(WM_PAINT):
-        app.rest.paint(window)
+        app.rest.paint(window, now: app.clock.monotonicSeconds)
     case UInt32(WM_LBUTTONDOWN):
         app.rest.beginPress(window, point: mousePoint(lParam), now: app.clock.monotonicSeconds)
     case UInt32(WM_LBUTTONUP):
-        app.rest.endPress(window, point: mousePoint(lParam))
+        app.rest.endPress(window, point: mousePoint(lParam), now: app.clock.monotonicSeconds)
+    case UInt32(WM_MOUSEMOVE):
+        app.rest.movePress(window, point: mousePoint(lParam))
+    case UInt32(WM_MOUSELEAVE):
+        app.rest.leavePress(window)
     case UInt32(WM_CAPTURECHANGED), UInt32(WM_CANCELMODE):
-        app.rest.cancelPress()
+        app.rest.cancelPress(in: window)
+    case UInt32(WM_TIMER):
+        if wParam == RestWindows.holdTimer { app.rest.checkPress(now: app.clock.monotonicSeconds) }
+        else if wParam == RestWindows.wallpaperTimer { app.rest.animateBackdrop(window) }
     case UInt32(WM_CLOSE):
         // The coordinator owns the lifetime of rest windows.
         break
