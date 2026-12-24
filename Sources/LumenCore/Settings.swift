@@ -133,6 +133,7 @@ public struct LumenSettings: Codable, Equatable {
     ]
 
     public var useSolarSchedule: Bool?
+    public var solarCoordinates: SolarCoordinates?
     public var eyeShieldConfig: EyeShieldConfig
     public var preset: RhythmPreset
     public var blinkConfig: BlinkConfig
@@ -184,8 +185,10 @@ public struct LumenSettings: Codable, Equatable {
         hasCompletedOnboarding: Bool = false,
         breakBackgroundStyle: BreakBackgroundStyle = .dynamicSky,
         customBreakImageFilename: String? = nil,
-        windowsBreakBackgroundMotionEnabled: Bool = true
+        windowsBreakBackgroundMotionEnabled: Bool = true,
+        solarCoordinates: SolarCoordinates? = nil
     ) {
+        self.solarCoordinates = solarCoordinates
         self.eyeShieldConfig = eyeShieldConfig
         self.preset = preset
         self.blinkConfig = blinkConfig
@@ -210,6 +213,7 @@ public struct LumenSettings: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         useSolarSchedule = try values.decodeIfPresent(Bool.self, forKey: .useSolarSchedule)
+        solarCoordinates = try values.decodeIfPresent(SolarCoordinates.self, forKey: .solarCoordinates)
         let defaults = LumenSettings()
         eyeShieldConfig = try values.decodeIfPresent(EyeShieldConfig.self, forKey: .eyeShieldConfig) ?? defaults.eyeShieldConfig
         preset = try values.decodeIfPresent(RhythmPreset.self, forKey: .preset) ?? defaults.preset

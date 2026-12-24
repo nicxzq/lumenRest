@@ -97,7 +97,18 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             self?.refreshPreferences()
             self?.render()
         }
+        solarLocation.clockProvider = { [weak self] in
+            guard let self = self else { return (Date(), .autoupdatingCurrent) }
+            return (self.clock.currentDate, self.clock.calendar)
+        }
         solarLocation.onChange = { [weak self] in self?.render() }
+        solarLocation.onAutoDetected = { [weak self] coords in
+            guard let self = self, self.settings.solarCoordinates == nil else { return }
+            var next = self.settings
+            next.solarCoordinates = coords
+            self.applySettings(next)
+        }
+        solarLocation.setSavedCoordinates(settings.solarCoordinates)
         status.onClick = { [weak self] in self?.togglePopover() }
         capsule.onAction = { [weak self] in self?.breakAction($0) }
         overlay.onAction = { [weak self] in self?.breakAction($0) }
@@ -233,7 +244,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     private var effectiveEyeShieldConfig: EyeShieldConfig {
         var config = settings.eyeShieldConfig
         if tracksSun,
-           case let .ready(sunrise, sunset) = solarLocation.status(at: clock.currentDate, calendar: clock.calendar) {
+           case let .ready(sunrise, sunset, _) = solarLocation.status(at: clock.currentDate, calendar: clock.calendar) {
             var schedule = settings.timedSchedule
             schedule.nightStartMinute = sunset
             schedule.nightEndMinute = sunrise
@@ -507,6 +518,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             updated.launchAtLogin = launchAgent.isEnabled
         }
         settings = updated
+        solarLocation.setSavedCoordinates(updated.solarCoordinates)
         refreshLanguage(force: updated.language != previous.language)
         if updated.preset != previous.preset { engine.setPreset(updated.preset) }
         engine.blinkConfig = updated.blinkConfig

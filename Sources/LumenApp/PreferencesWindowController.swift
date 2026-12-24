@@ -157,6 +157,8 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     private let sidebar = glass(.sidebar)
     private var numericControls: [ObjectIdentifier: NSControl] = [:]
     private weak var solarStatus: NSTextField?
+    private weak var solarControls: NSView?
+    private weak var solarLocationField: NSTextField?
     private var sidebarRows: [SidebarRowView] = []
     private var localizers: [(PreferencesWindowController) -> Void] = []
     private var startupError: Error?
@@ -622,17 +624,46 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
 
     func refreshSolarStatus() {
         guard let label = solarStatus else { return }
-        label.isHidden = !SolarLocation.usesSolarSchedule(settings)
-        guard !label.isHidden else { return }
+        let hidden = !SolarLocation.usesSolarSchedule(settings)
+        let visibilityChanged = (solarControls?.isHidden != hidden) || (label.isHidden != hidden)
+        solarControls?.isHidden = hidden
+        label.isHidden = hidden
+        if visibilityChanged { updateDividers() }
+        guard !hidden else { return }
         let message: String
         switch settings.eyeShieldConfig.isEnabled ? solarLocation.status(at: clock.currentDate, calendar: clock.calendar) : .disabled {
         case .disabled: message = L10n.solarDisabled
         case .authorizing: message = L10n.solarAuthorizing
         case .denied: message = L10n.solarDenied
+        case let .proxyMismatch(city): message = L10n.solarProxyMismatch(city)
+        case let .lookupFailed(query): message = L10n.solarLookupFailed(query)
         case .unavailable: message = L10n.solarUnavailable
-        case let .ready(sunrise, sunset): message = L10n.solarTimes(sunrise: sunrise, sunset: sunset)
+        case let .ready(sunrise, sunset, locationLabel):
+            message = L10n.solarTimes(sunrise: sunrise, sunset: sunset, label: locationLabel)
         }
         if label.stringValue != message { label.stringValue = message }
+    }
+
+    func submitSolarLocation(_ input: String) {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        solarLocationField?.abortEditing()
+        solarLocationField?.stringValue = trimmed
+        guard !trimmed.isEmpty else {
+            solarLocation.clearTransientFailure()
+            edit { $0.solarCoordinates = nil }
+            return
+        }
+        let lang = settings.language.resolved()
+        solarLocation.resolveInput(trimmed, language: lang) { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success(let coords):
+                self.solarLocation.clearTransientFailure()
+                self.edit { $0.solarCoordinates = coords }
+            case .failure(let error):
+                self.solarLocation.reportLookupFailure(error.query)
+            }
+        }
     }
 
     private func rhythmTab() -> [NSView] {
@@ -737,6 +768,52 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         let manualNote = detail(L10n.manualScheduleNote)
         let solarNote = detail("")
         solarStatus = solarNote
+        let locationField = NSTextField()
+        locationField.controlSize = .small
+        locationField.font = .systemFont(ofSize: 13)
+        locationField.placeholderString = L10n.solarLocationPlaceholder
+        locationField.setAccessibilityLabel(L10n.solarLocationPlaceholder)
+        locationField.setContentHuggingPriority(.init(1), for: .horizontal)
+        locationField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        localizers.append { _ in
+            locationField.placeholderString = L10n.solarLocationPlaceholder
+            locationField.setAccessibilityLabel(L10n.solarLocationPlaceholder)
+        }
+        bind(locationField) { owner, _ in owner.submitSolarLocation(locationField.stringValue) }
+        solarLocationField = locationField
+        let setLocationButton = localizedButton({ L10n.solarSetButton }) { [weak self] in
+            guard let self = self else { return }
+            self.submitSolarLocation(self.solarLocationField?.stringValue ?? "")
+        }
+        setLocationButton.controlSize = .small
+        setLocationButton.setContentHuggingPriority(.required, for: .horizontal)
+        setLocationButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let autoLocateButton = localizedButton({ L10n.solarAutoLocateButton }) { [weak self] in
+            guard let self = self else { return }
+            self.solarLocationField?.abortEditing()
+            self.solarLocation.autoLocate(calendar: self.clock.calendar, at: self.clock.currentDate) { [weak self] result in
+                guard let self = self else { return }
+                if case .success(let coords) = result {
+                    self.edit { $0.solarCoordinates = coords }
+                }
+            }
+        }
+        autoLocateButton.controlSize = .small
+        autoLocateButton.setContentHuggingPriority(.required, for: .horizontal)
+        autoLocateButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let locationRow = stack([locationField, setLocationButton, autoLocateButton], axis: .horizontal, spacing: 6)
+        let solarStack = column([locationRow, solarNote])
+        solarControls = solarStack
+        refreshers.append { owner in
+            guard let field = owner.solarLocationField, field.currentEditor() == nil else { return }
+            let display: String
+            if let coords = owner.settings.solarCoordinates, coords.isValid {
+                display = (coords.label?.isEmpty == false ? coords.label : nil) ?? coords.formattedCoordinates
+            } else {
+                display = ""
+            }
+            if field.stringValue != display { field.stringValue = display }
+        }
         let manualKelvin = numberField(L10n.manualKelvin, Double(kelvin.lowerBound)...Double(kelvin.upperBound), integral: true, get: { owner in
             if case .manual(let value, _) = owner.settings.eyeShieldConfig.mode { return Double(value) }
             return Double(owner.manualColor.kelvin)
@@ -765,7 +842,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
             }, set: { owner, index in
                 owner.edit { $0.applyEyeShieldScheduleKind(index, fallbackManual: owner.manualColor) }
             }),
-            solarNote, manualControls,
+            solarStack, manualControls,
             heading(L10n.scheduleWakeUp),
             time(L10n.wakeTime, \.wakeUpAnchorSchedule.wakeUpMinute),
             number(L10n.awakeHours, \.wakeUpAnchorSchedule.awakeHours, 1...24),

@@ -254,20 +254,40 @@ enum L10n {
 
     static var presetOptions: [String] { [preset202020, presetPomodoro, presetDeepWork, presetCustom] }
     static var scheduleOptions: [String] { [scheduleWakeUp, scheduleTimed, scheduleManual, tr("日出日落", "Sunrise & Sunset")] }
+    static var solarLocationPlaceholder: String {
+        tr("城市名或经纬度（如 长沙 / 28.20, 112.85）", "City or lat, lon (e.g. Changsha)")
+    }
+    static var solarSetButton: String { tr("设置", "Set") }
+    static var solarAutoLocateButton: String { tr("自动定位", "Auto Locate") }
     static var solarDisabled: String { tr("启用护眼后获取位置。", "Enable Eye Shield to use your location.") }
     static var solarAuthorizing: String {
         tr("正在等待定位，暂用固定时段。", "Waiting for location. Using the fixed schedule for now.")
     }
+    static var solarLocating: String {
+        tr("正在获取位置，暂用固定时段。", "Locating… Using the fixed schedule for now.")
+    }
     static var solarDenied: String {
-        tr("定位权限被拒绝或受限。请前往系统设置开启定位权限，当前使用固定时段。",
-           "Location access is denied or restricted. Enable it in System Settings. Using the fixed schedule.")
+        tr("系统定位未开启或无权限，可在上方输入城市名或经纬度，当前使用固定时段。",
+           "Location access is unavailable or denied. Enter a city or coordinates above. Using the fixed schedule.")
+    }
+    static func solarProxyMismatch(_ city: String) -> String {
+        tr("IP 定位返回 \(city)（与当前时区不符，可能开启了代理），请直接输入城市名或经纬度，暂用固定时段。",
+           "IP geolocation returned \(city) (does not match your time zone, likely due to a VPN/proxy). Enter a city or coordinates above.")
+    }
+    static func solarLookupFailed(_ query: String) -> String {
+        tr("未找到“\(query)”，请输入常见城市名或经纬度（如 28.20, 112.85）。",
+           "Could not find “\(query)”. Enter a city name or coordinates (e.g. 28.20, 112.85).")
     }
     static var solarUnavailable: String {
         tr("当前位置暂无有效日出日落时间，正在使用固定时段。",
            "Sunrise and sunset are unavailable at this location. Using the fixed schedule.")
     }
-    static func solarTimes(sunrise: Int, sunset: Int) -> String {
+    static func solarTimes(sunrise: Int, sunset: Int, label: String? = nil) -> String {
         func time(_ minute: Int) -> String { String(format: "%02d:%02d", minute / 60, minute % 60) }
+        if let label = label, !label.isEmpty {
+            return tr("\(label) · 日出 \(time(sunrise)) · 日落 \(time(sunset))",
+                      "\(label) · Sunrise \(time(sunrise)) · Sunset \(time(sunset))")
+        }
         return tr("日出 \(time(sunrise)) · 日落 \(time(sunset))", "Sunrise \(time(sunrise)) · Sunset \(time(sunset))")
     }
     static var breakModeOptions: [String] { [skippable, enforced] }

@@ -245,6 +245,22 @@ final class UISmoke {
         expect(label.stringValue == L10n.solarDenied && app.smokeEffectiveMode == fallback,
                "Location denial did not immediately show the denied message and restore the fixed schedule")
         checkVisibleLayout(label, in: preferences, description: "Solar permission notice")
+        preferences.submitSolarLocation("长沙")
+        let expectedCity = L10n.current == .zhHans ? "长沙" : "Changsha"
+        expect(label.stringValue.contains(expectedCity) && app.smokeEffectiveMode != fallback,
+               "Manual city input did not recover solar schedule from CoreLocation denial")
+        for issue in preferences.smokeLayoutIssues() { fail("Solar city layout: \(issue)") }
+        preferences.submitSolarLocation("28.1975, 112.849")
+        expect(app.smokeSettings.solarCoordinates?.latitude == 28.1975 &&
+               app.smokeSettings.solarCoordinates?.longitude == 112.849 &&
+               app.smokeSettings.solarCoordinates?.label == nil &&
+               app.smokeEffectiveMode != fallback,
+               "Manual coordinate pair did not persist and activate solar schedule")
+        preferences.submitSolarLocation("")
+        expect(app.smokeSettings.solarCoordinates == nil &&
+               label.stringValue == L10n.solarDenied &&
+               app.smokeEffectiveMode == fallback,
+               "Clearing manual solar location did not restore fallback behavior")
         app.solarLocation.smokeAuthorization(.authorizedAlways)
         expect(label.stringValue == L10n.solarAuthorizing, "Authorization recovery did not return to waiting for location")
         app.solarLocation.smokeCoordinate(latitude: 90, longitude: 0)

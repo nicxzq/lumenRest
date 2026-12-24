@@ -900,6 +900,63 @@ do {
         check(nonSolar.useSolarSchedule != true && nonSolar.eyeShieldConfig.mode == mode,
               "Selecting non-scheduled mode \(index) clears the solar flag")
     }
+
+    // Coordinate parsing checks
+    let asciiPair = SolarSchedule.parseCoordinates("28.1975, 112.849")
+    check(asciiPair != nil && abs(asciiPair!.latitude - 28.1975) < 0.0001 && abs(asciiPair!.longitude - 112.849) < 0.0001,
+          "ASCII comma coordinate pair parses")
+    let cjkPair = SolarSchedule.parseCoordinates(" 28.2282，112.9388 ")
+    check(cjkPair != nil && abs(cjkPair!.latitude - 28.2282) < 0.0001 && abs(cjkPair!.longitude - 112.9388) < 0.0001,
+          "Full-width Chinese comma coordinate pair parses")
+    let spacePair = SolarSchedule.parseCoordinates("35.6762 139.6503")
+    check(spacePair != nil && abs(spacePair!.latitude - 35.6762) < 0.0001 && abs(spacePair!.longitude - 139.6503) < 0.0001,
+          "Whitespace-separated coordinate pair parses")
+    check(SolarSchedule.parseCoordinates("长沙") == nil &&
+          SolarSchedule.parseCoordinates("91, 112") == nil &&
+          SolarSchedule.parseCoordinates("28, 181") == nil &&
+          SolarSchedule.parseCoordinates("nan, 112") == nil &&
+          SolarSchedule.parseCoordinates("28.2") == nil,
+          "Invalid or out-of-range coordinate strings return nil")
+
+    // Built-in offline city lookup checks
+    let csZh = SolarSchedule.lookupBuiltInCity("长沙", language: .zhHans)
+    let csSuffix = SolarSchedule.lookupBuiltInCity("长沙市", language: .zhHans)
+    let csEn = SolarSchedule.lookupBuiltInCity("changsha", language: .en)
+    let tokyo = SolarSchedule.lookupBuiltInCity("Tokyo", language: .zhHans)
+    check(csZh?.label == "长沙" && csZh?.isValid == true && csSuffix == csZh,
+          "Built-in city lookup resolves Chinese names with or without 市 suffix")
+    check(csEn?.label == "Changsha" && csEn?.isValid == true,
+          "Built-in city lookup resolves case-insensitive English names")
+    check(tokyo?.label == "东京" && tokyo?.isValid == true,
+          "Built-in city lookup resolves international cities in requested language")
+    check(SolarSchedule.lookupBuiltInCity("不存在的神秘小镇", language: .zhHans) == nil,
+          "Unknown city returns nil from built-in table")
+
+    // Timezone consistency (VPN / proxy guard) checks
+    var shanghaiCalendar = Calendar(identifier: .gregorian)
+    shanghaiCalendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+    var laCalendar = Calendar(identifier: .gregorian)
+    laCalendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+    check(SolarSchedule.isTimezoneConsistent(longitude: 112.9388, calendar: shanghaiCalendar, at: date),
+          "Changsha is consistent with Asia/Shanghai")
+    check(SolarSchedule.isTimezoneConsistent(longitude: 87.6168, calendar: shanghaiCalendar, at: date),
+          "Urumqi is allowed within Asia/Shanghai offset tolerance")
+    check(!SolarSchedule.isTimezoneConsistent(longitude: -118.2437, calendar: shanghaiCalendar, at: date),
+          "Los Angeles IP is rejected as inconsistent with Asia/Shanghai")
+    check(SolarSchedule.isTimezoneConsistent(longitude: -118.2437, calendar: laCalendar, at: date),
+          "Los Angeles is consistent with America/Los_Angeles")
+
+    // Saved solarCoordinates round-trip & legacy JSON compatibility
+    var withCoords = settings
+    withCoords.solarCoordinates = SolarCoordinates(latitude: 28.2282, longitude: 112.9388, label: "长沙")
+    let coordsJSON = try JSONEncoder().encode(withCoords)
+    let decodedWithCoords = try JSONDecoder().decode(LumenSettings.self, from: coordsJSON)
+    check(decodedWithCoords.solarCoordinates == withCoords.solarCoordinates,
+          "solarCoordinates round-trips through JSON")
+    let legacyJSON = Data("{\"useSolarSchedule\":true}".utf8)
+    let decodedLegacy = try JSONDecoder().decode(LumenSettings.self, from: legacyJSON)
+    check(decodedLegacy.solarCoordinates == nil,
+          "Legacy settings JSON without solarCoordinates decodes as nil")
 } catch {
     check(false, "Solar settings checks threw: \(error)")
 }

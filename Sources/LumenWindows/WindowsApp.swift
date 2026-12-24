@@ -402,7 +402,12 @@ final class WindowsApp {
     private func effectiveEyeShieldConfig(at date: Date, calendar: Calendar) -> EyeShieldConfig {
         var config = settings.eyeShieldConfig
         guard usesSolarSchedule, config.isEnabled else { return config }
-        let times = WindowsSolarLocation.shared.times(at: date, calendar: calendar)
+        let savedTimes: (sunrise: Int, sunset: Int)? = {
+            guard let coords = settings.solarCoordinates, coords.isValid else { return nil }
+            return SolarSchedule.times(at: date, calendar: calendar,
+                                       latitude: coords.latitude, longitude: coords.longitude)
+        }()
+        let times = savedTimes ?? WindowsSolarLocation.shared.times(at: date, calendar: calendar)
         solarTimesAvailable = times != nil
         if let times = times {
             var schedule = settings.timedSchedule
