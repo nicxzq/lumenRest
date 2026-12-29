@@ -46,15 +46,21 @@ public enum LaunchAgentSpec {
         return .notInstalled(expectedApplicationsURL: systemApplications, currentBundleURL: bundleURL)
     }
 
-    public static func renderPlistData(executablePath: String) throws -> Data {
-        let plist: [String: Any] = [
+    public static func renderPlistData(
+        executablePath: String,
+        keepAliveOnAbnormalExit: Bool = false
+    ) throws -> Data {
+        var plist: [String: Any] = [
             "Label": label,
             "ProgramArguments": [executablePath],
             "RunAtLoad": true,
-            "KeepAlive": false,
+            "KeepAlive": keepAliveOnAbnormalExit ? ["SuccessfulExit": false] : false,
             "ProcessType": "Interactive",
             "LimitLoadToSessionType": "Aqua"
         ]
+        if keepAliveOnAbnormalExit {
+            plist["ThrottleInterval"] = 5
+        }
         return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
     }
 }

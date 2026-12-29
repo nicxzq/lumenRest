@@ -27,9 +27,11 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     private var console: PopoverViewController? { popoverPanel?.console }
     private let capsule = PreBreakCapsuleController()
     private let blink = BlinkPromptController()
-    private let overlay = BreakOverlayController()
+    private let overlay: BreakOverlayController
+    private let parentLock: ParentLockController
     private var timer: Timer?
     private var screenObserver: NSObjectProtocol?
+    private var powerOffObserver: NSObjectProtocol?
     private var settings: LumenSettings
     private var sleeping = false
     private var locked = false
@@ -40,6 +42,10 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     private var lastSave = 0.0
     private var lastPhase: StatusReading.Kind?
     private var presentingBreak = false
+    private var authorizedTermination = false
+    private var systemPoweringOff = false
+    private var preferencesUnlockedSession = false
+    private var savedBreakCheckpointKind: BreakKind?
     private var settingsSave: DispatchWorkItem?
     private var calibrationSave: DispatchWorkItem?
     private var preferencesWindowController: PreferencesWindowController?
@@ -50,6 +56,8 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         let launchAgent = LaunchAgentManager(dryRun: smoke)
         self.launchAgent = launchAgent
         self.smoke = smoke
+        self.overlay = BreakOverlayController(allowSystemPresentationLock: !smoke)
+        self.parentLock = ParentLockController(smoke: smoke)
         solarLocation = SolarLocation(dryRun: smoke)
         self.dryDisplay = smoke || dryDisplay
         let testClock = smoke ? ManualClock(currentDate: Date(), calendar: .current) : nil
@@ -114,6 +122,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         overlay.onAction = { [weak self] in self?.breakAction($0) }
         overlay.onChangeBackground = { [weak self] in self?.command(.background($0)) }
         overlay.onPickWallpaper = { [weak self] in self?.chooseWallpaper(fromBreak: true) }
+        parentLock.onSuspendBreakOverlay = { [weak self] in self?.overlay.setAuthOverlaySuspended($0) }
         engine.onPreBreakEnded = { [weak self] in self?.capsule.close() }
 
         if let display = display {
@@ -132,6 +141,16 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
 
         if !smoke {
             SingleInstanceGuard.shared.observeActivation { [weak self] in self?.showPopover() }
+            if settings.parentLock.isEffectivelyActive, let checkpoint = persistence?.loadActiveBreak() {
+                let remaining = checkpoint.endsAt.timeIntervalSince(clock.currentDate)
+                if (2.0...3600.0).contains(remaining) {
+                    engine.resumeBreak(kind: checkpoint.kind, remainingSeconds: remaining, totalSeconds: checkpoint.totalSeconds)
+                } else {
+                    persistence?.clearActiveBreak()
+                }
+            } else {
+                persistence?.clearActiveBreak()
+            }
             if !settings.hasCompletedOnboarding {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     guard let self = self, !self.settings.hasCompletedOnboarding else { return }
@@ -151,6 +170,12 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             self?.refreshPreferences()
             self?.render()
         }
+        powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.systemPoweringOff = true
+            self?.persistence?.clearActiveBreak()
+        }
         tick()
         if smoke {
             let runner = UISmoke(app: self)
@@ -159,16 +184,44 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if smoke || systemPoweringOff || authorizedTermination || !settings.parentLock.isEffectivelyActive {
+            persistence?.clearActiveBreak()
+            return .terminateNow
+        }
+        let duringBreak: Bool
+        if case .onBreak = engine.phase { duringBreak = true } else { duringBreak = false }
+        parentLock.authenticate(reason: L10n.parentAuthQuitReason, config: settings.parentLock, duringBreak: duringBreak) { [weak self] approved in
+            guard let self = self else {
+                NSApp.reply(toApplicationShouldTerminate: false)
+                return
+            }
+            if approved {
+                self.authorizedTermination = true
+                self.persistence?.clearActiveBreak()
+                NSApp.reply(toApplicationShouldTerminate: true)
+            } else {
+                self.recordBlockedExitAttempt()
+                NSApp.reply(toApplicationShouldTerminate: false)
+            }
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         if let localeObserver = localeObserver { NotificationCenter.default.removeObserver(localeObserver) }
         if let timeZoneObserver = timeZoneObserver { NotificationCenter.default.removeObserver(timeZoneObserver) }
+        if let powerOffObserver = powerOffObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(powerOffObserver)
+        }
         solarLocation.setEnabled(false)
         if !smoke { SingleInstanceGuard.shared.stopObserving() }
         cleanupSmokeWallpaper()
         if let screenObserver = screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         settingsSave?.cancel()
         persistence?.saveSettings(settings)
+        persistence?.clearActiveBreak()
         saveStats()
         persistence?.flush()
         if calibrationSave != nil {
@@ -219,6 +272,11 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
 
     private func emergencyReset() {
         emergency = true
+        if settings.parentLock.isEffectivelyActive && settings.parentLock.lockBreakEscape,
+           case .onBreak = engine.phase {
+            render()
+            return
+        }
         engine.reset()
         capsule.close()
         blink.close(animated: false)
@@ -310,13 +368,32 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             if settings.blinkConfig.enabled && engine.isBlinkPromptActive { blink.show() } else { blink.close() }
             if case .onBreak(let kind, let remaining, let total, let presentation, let controls) = engine.phase {
                 closePopover()
+                let parentLocked = settings.parentLock.isEffectivelyActive && settings.parentLock.lockBreakEscape
+                if settings.parentLock.isEffectivelyActive && savedBreakCheckpointKind != kind {
+                    savedBreakCheckpointKind = kind
+                    persistence?.saveActiveBreak(
+                        Persistence.ActiveBreakCheckpoint(
+                            kind: kind,
+                            endsAt: clock.currentDate.addingTimeInterval(remaining),
+                            totalSeconds: total
+                        )
+                    )
+                } else if !settings.parentLock.isEffectivelyActive && savedBreakCheckpointKind != nil {
+                    savedBreakCheckpointKind = nil
+                    persistence?.clearActiveBreak()
+                }
                 overlay.update(kind: kind, remaining: remaining, total: total, presentation: presentation,
-                               controls: controls, date: clock.currentDate, calendar: clock.calendar,
+                               controls: controls, parentLockProtected: parentLocked,
+                               date: clock.currentDate, calendar: clock.calendar,
                                backgroundStyle: settings.breakBackgroundStyle,
                                wallpaperFilename: settings.customBreakImageFilename,
                                maxPixelSize: settings.breakBackgroundStyle == .customImage ? wallpaperRenderPixels : 0,
                                wallpaperLoader: wallpaperStore.loadCGImage)
             } else {
+                if savedBreakCheckpointKind != nil {
+                    savedBreakCheckpointKind = nil
+                    persistence?.clearActiveBreak()
+                }
                 overlay.close()
             }
         }
@@ -376,6 +453,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             saved.skippedBreaks += activity.skippedBreaks
             saved.naturalBreaks += activity.naturalBreaks
             saved.blinkPromptsShown += activity.blinkPromptsShown
+            saved.blockedExitAttempts += activity.blockedExitAttempts
             days[activity.dayKey] = saved
         }
         var result = session
@@ -390,24 +468,88 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         if let persistence = persistence { persistence.saveStats(combinedStats) }
     }
 
+    private func recordBlockedExitAttempt() {
+        engine.recordBlockedExitAttempt()
+        saveStats()
+        render()
+    }
+
+    private func withParentAuth(reason: String, duringBreak: Bool = false, action: @escaping () -> Void) {
+        guard settings.parentLock.isEffectivelyActive else {
+            action()
+            return
+        }
+        parentLock.authenticate(reason: reason, config: settings.parentLock, duringBreak: duringBreak) { [weak self] approved in
+            guard let self = self else { return }
+            if approved {
+                action()
+            } else {
+                self.recordBlockedExitAttempt()
+                if duringBreak { self.reportBreak { L10n.parentAuthCancelled } }
+                else { self.console?.report { L10n.parentAuthCancelled } }
+            }
+        }
+    }
+
     private func breakAction(_ action: BreakAction) {
+        let breakLocked = settings.parentLock.isEffectivelyActive && settings.parentLock.lockBreakEscape
         switch action {
         case .start:
             if case .onBreak = engine.phase { return }
             if case .preBreak(let kind, _, _) = engine.phase { engine.startBreakNow(kind: kind) }
             else { engine.startBreakNow() }
             engine.handleSystemUnlockOrWake()
+            render()
         case .snooze(let seconds):
-            guard engine.snoozeBreak(seconds: seconds) else { reportBreak { L10n.breakDeferralLimit }; return }
+            let run = { [weak self] in
+                guard let self = self else { return }
+                guard self.engine.snoozeBreak(seconds: seconds) else {
+                    self.reportBreak { L10n.breakDeferralLimit }
+                    return
+                }
+                self.render()
+            }
+            if breakLocked { withParentAuth(reason: L10n.parentAuthBreakReason, duringBreak: true, action: run) }
+            else { run() }
         case .skip:
-            guard engine.skipBreak() else { reportBreak { L10n.breakCannotSkip }; return }
+            let run = { [weak self] in
+                guard let self = self else { return }
+                guard self.engine.skipBreak() else {
+                    self.reportBreak { L10n.breakCannotSkip }
+                    return
+                }
+                self.render()
+            }
+            if breakLocked { withParentAuth(reason: L10n.parentAuthBreakReason, duringBreak: true, action: run) }
+            else { run() }
         case .finish:
             guard case .onBreak(_, let remaining, _, _, .skippable) = engine.phase else { return }
-            // Use the engine's normal completion path for counting long-break cycles and daily totals.
-            clock.finishBreak(remaining: remaining) { engine.tick(idleSeconds: 0, sensorSnapshot: snapshot) }
-            engine.handleSystemUnlockOrWake()
+            let run = { [weak self] in
+                guard let self = self else { return }
+                // Use the engine's normal completion path for counting long-break cycles and daily totals.
+                self.clock.finishBreak(remaining: remaining) {
+                    self.engine.tick(idleSeconds: 0, sensorSnapshot: self.snapshot)
+                }
+                self.engine.handleSystemUnlockOrWake()
+                self.render()
+            }
+            if breakLocked { withParentAuth(reason: L10n.parentAuthBreakReason, duringBreak: true, action: run) }
+            else { run() }
         case .escape(let held):
-            guard engine.emergencyEscapeBreak(heldSeconds: held) else { return }
+            if breakLocked {
+                withParentAuth(reason: L10n.parentAuthBreakReason, duringBreak: true) { [weak self] in
+                    guard let self = self else { return }
+                    if case .onBreak(_, _, _, _, .enforced) = self.engine.phase {
+                        _ = self.engine.emergencyEscapeBreak(heldSeconds: .infinity)
+                    } else if case .onBreak(_, _, _, _, .skippable) = self.engine.phase {
+                        _ = self.engine.skipBreak()
+                    }
+                    self.render()
+                }
+            } else {
+                guard engine.emergencyEscapeBreak(heldSeconds: held) else { return }
+                render()
+            }
         case .lockScreen:
             guard !dryDisplay else { return }
             let process = Process()
@@ -422,9 +564,7 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             }
             do { try process.run() }
             catch { reportBreak { L10n.lockScreenHint } }
-            return
         }
-        render()
     }
 
     private func reportBreak(_ message: @escaping () -> String) {
@@ -437,6 +577,16 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         var next = settings
         switch command {
         case .preset(let preset):
+            if settings.parentLock.isEffectivelyActive {
+                withParentAuth(reason: L10n.parentAuthModifyReason) { [weak self] in
+                    guard let self = self else { return }
+                    var updated = self.settings
+                    updated.preset = preset
+                    if self.onboardingStep == 0 && !updated.hasCompletedOnboarding { self.onboardingStep = 1 }
+                    self.applySettings(updated)
+                }
+                return
+            }
             next.preset = preset
             if onboardingStep == 0 && !next.hasCompletedOnboarding { onboardingStep = 1 }
         case .eyeShield(let enabled):
@@ -457,8 +607,26 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             next.applyEyeShieldScheduleKind(index, fallbackManual: (desiredColor.kelvin, desiredColor.brightness))
             if onboardingStep == 1 && !next.hasCompletedOnboarding { onboardingStep = 2 }
         case .enforcement(let mode):
+            if mode == .skippable && settings.parentLock.isEffectivelyActive {
+                withParentAuth(reason: L10n.parentAuthModifyReason) { [weak self] in
+                    guard let self = self else { return }
+                    var updated = self.settings
+                    updated.arbiterConfig.enforcementMode = mode
+                    self.applySettings(updated)
+                }
+                return
+            }
             next.arbiterConfig.enforcementMode = mode
         case .fullscreen(let policy):
+            if policy != .overlayThrough && settings.parentLock.isEffectivelyActive {
+                withParentAuth(reason: L10n.parentAuthModifyReason) { [weak self] in
+                    guard let self = self else { return }
+                    var updated = self.settings
+                    updated.arbiterConfig.fullscreenPolicy = policy
+                    self.applySettings(updated)
+                }
+                return
+            }
             next.arbiterConfig.fullscreenPolicy = policy
         case .statusBar(let mode):
             next.statusBarMode = mode
@@ -475,7 +643,14 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             next.hasCompletedOnboarding = false
         case .openPreferences:
             closePopover()
-            openPreferences()
+            if settings.parentLock.isEffectivelyActive && !preferencesUnlockedSession {
+                withParentAuth(reason: L10n.parentAuthPreferencesReason) { [weak self] in
+                    self?.preferencesUnlockedSession = true
+                    self?.openPreferences()
+                }
+            } else {
+                openPreferences()
+            }
             return
         case .takeOver:
             if display?.nightShiftMonitor.setNightShiftEnabled(false) == true {
@@ -496,8 +671,17 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             breakAction(.start)
             return
         case .pause:
-            if case .pausedByUser = engine.phase { engine.resume() }
-            else { engine.pause(durationSeconds: 3600) }
+            if case .pausedByUser = engine.phase {
+                engine.resume()
+            } else if settings.parentLock.isEffectivelyActive {
+                withParentAuth(reason: L10n.parentAuthModifyReason) { [weak self] in
+                    self?.engine.pause(durationSeconds: 3600)
+                    self?.render()
+                }
+                return
+            } else {
+                engine.pause(durationSeconds: 3600)
+            }
         case .quit:
             NSApp.terminate(nil)
             return
@@ -508,9 +692,18 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     func applySettings(_ next: LumenSettings, calibrations: [UUID: DisplayCalibrationOffset]? = nil) {
         let previous = settings
         var updated = next
-        if next.launchAtLogin != previous.launchAtLogin {
+        if updated.parentLock.keepAliveOnForceQuit && !previous.parentLock.keepAliveOnForceQuit && !updated.launchAtLogin {
+            updated.launchAtLogin = true
+        }
+        let previousKeepAlive = previous.launchAtLogin
+            && previous.parentLock.isEffectivelyActive
+            && previous.parentLock.keepAliveOnForceQuit
+        let nextKeepAlive = updated.launchAtLogin
+            && updated.parentLock.isEffectivelyActive
+            && updated.parentLock.keepAliveOnForceQuit
+        if updated.launchAtLogin != previous.launchAtLogin || nextKeepAlive != previousKeepAlive {
             do {
-                try launchAgent.setEnabled(next.launchAtLogin)
+                try launchAgent.setEnabled(updated.launchAtLogin, keepAliveOnAbnormalExit: nextKeepAlive)
                 preferencesWindowController?.reportStartup(nil)
             } catch {
                 preferencesWindowController?.reportStartup(error)
@@ -637,7 +830,11 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
                 self?.command(.revisitOnboarding)
                 self?.showPopover()
             }
+            controller.onConfigurePin = { [weak self] window, completion in
+                self?.parentLock.presentPinSetup(from: window, completion: completion)
+            }
             controller.onClose = { [weak self] in
+                self?.preferencesUnlockedSession = false
                 self?.preferencesWindowController = nil
                 DispatchQueue.main.async { reclaimFreedMemory() }
             }
@@ -770,6 +967,29 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     func smokePopover() { togglePopover() }
     func smokeFinish() { breakAction(.finish) }
     func smokeReset() { emergencyReset() }
+    var smokeOverlaySystemLocked: Bool { overlay.isSystemPresentationLocked }
+    var smokeKeepAliveEnabled: Bool { launchAgent.isKeepAliveEnabled }
+    var smokeBlockedExitAttempts: Int { combinedStats.currentDay.blockedExitAttempts }
+    func smokeSetParentAuthResult(_ result: Bool?) {
+        parentLock.smokeAuthHandler = result.map { approved in { _ in approved } }
+    }
+    func smokeApplyParentLock(_ config: ParentLockConfig, launchAtLogin: Bool? = nil) {
+        var next = settings
+        next.parentLock = config
+        if let launchAtLogin = launchAtLogin { next.launchAtLogin = launchAtLogin }
+        applySettings(next)
+    }
+    func smokeAttemptTermination() -> Bool {
+        if !settings.parentLock.isEffectivelyActive { return true }
+        var approved = false
+        parentLock.authenticate(reason: L10n.parentAuthQuitReason, config: settings.parentLock) { result in
+            approved = result
+            if !result { self.recordBlockedExitAttempt() }
+        }
+        return approved
+    }
+    func smokeAttemptPause() { command(.pause) }
+    func smokeAttemptEscapeBreak() { breakAction(.escape(.infinity)) }
     var smokeStatus: (popover: Bool, capsule: Bool, blink: Bool, blinkWindows: Int, overlays: Int,
                       visibleOverlays: Int, key: Bool, completed: Int) {
         (popoverPanel?.isVisible == true, capsule.isShowing, blink.isShowing, blink.windowCount, overlay.windowCount,

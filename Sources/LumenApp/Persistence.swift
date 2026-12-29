@@ -21,7 +21,14 @@ final class Persistence {
         }
     }
 
+    struct ActiveBreakCheckpoint: Codable, Equatable {
+        let kind: BreakKind
+        let endsAt: Date
+        let totalSeconds: Double
+    }
+
     var calibrationsURL: URL { directory.appendingPathComponent("calibrations.json") }
+    private var activeBreakURL: URL { directory.appendingPathComponent("active-break.json") }
 
     func loadSettings() -> LumenSettings {
         load("settings.json") { try JSONDecoder().decode(LumenSettings.self, from: $0) } ?? LumenSettings()
@@ -41,6 +48,34 @@ final class Persistence {
 
     func saveStats(_ stats: StatsStore) {
         save("stats.json") { try stats.encodeJSON() }
+    }
+
+    func saveActiveBreak(_ checkpoint: ActiveBreakCheckpoint) {
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(checkpoint).write(to: activeBreakURL, options: .atomic)
+        } catch {
+            NSLog("LumenRest: cannot write active-break.json: %@", error.localizedDescription)
+        }
+    }
+
+    func loadActiveBreak() -> ActiveBreakCheckpoint? {
+        load("active-break.json") { data in
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(ActiveBreakCheckpoint.self, from: data)
+        }
+    }
+
+    func clearActiveBreak() {
+        do {
+            try FileManager.default.removeItem(at: activeBreakURL)
+        } catch CocoaError.fileNoSuchFile {
+            // Nothing to clear.
+        } catch {
+            NSLog("LumenRest: cannot remove active-break.json: %@", error.localizedDescription)
+        }
     }
 
     func flush() {

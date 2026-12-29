@@ -439,6 +439,29 @@ public final class FocusEngine {
         )
     }
 
+    /// Restores an interrupted break (e.g., after abnormal termination when KeepAlive restarts the app).
+    public func resumeBreak(kind: BreakKind, remainingSeconds: Double, totalSeconds: Double) {
+        let clampedTotal = max(1.0, totalSeconds)
+        let clampedRemaining = max(1.0, min(remainingSeconds, clampedTotal))
+        let effectiveTotal = max(clampedRemaining, clampedTotal)
+        let controls: BreakControls
+        switch arbiterConfig.enforcementMode {
+        case .skippable:
+            controls = .skippable
+        case let .enforced(hold):
+            controls = .enforced(escapeHoldSeconds: max(1.0, hold))
+        }
+        resetCurrentRoundState()
+        lastTickMonotonic = clock.monotonicSeconds
+        phase = .onBreak(
+            kind: kind,
+            remainingSeconds: clampedRemaining,
+            totalDuration: effectiveTotal,
+            presentation: .fullOverlay,
+            controls: controls
+        )
+    }
+
     /// Snooze an upcoming or active break by `seconds` (e.g., 60s or 300s).
     /// Returns `false` if blocked by deferral cap or enforced mode during an active break.
     @discardableResult
@@ -529,6 +552,12 @@ public final class FocusEngine {
         resetCurrentRoundState()
         lastTickMonotonic = clock.monotonicSeconds
         phase = .idleWaitingFirstActivity
+    }
+
+    /// Records a parent-lock blocked exit/escape attempt in today's stats.
+    public func recordBlockedExitAttempt() {
+        stats.rolloverIfNeeded(for: clock.currentDate, calendar: clock.calendar)
+        stats.currentDay.blockedExitAttempts += 1
     }
 
     public func setPreset(_ newPreset: RhythmPreset) {

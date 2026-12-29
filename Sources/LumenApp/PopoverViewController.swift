@@ -389,14 +389,18 @@ final class PopoverViewController: NSViewController {
         pauseButton.title = reading.kind == .paused ? L10n.resume : L10n.pauseForHour
         let inBreak = reading.kind == .resting
         [pauseButton, breakButton, preset].forEach { $0.isEnabled = !inBreak }
+        let expectedPresetIndex: Int
+        switch settings.preset {
+        case .twentyTwentyTwenty: expectedPresetIndex = 0
+        case .pomodoro: expectedPresetIndex = 1
+        case .deepWork: expectedPresetIndex = 2
+        case .custom: expectedPresetIndex = 3
+        }
+        if preset.indexOfSelectedItem != expectedPresetIndex {
+            preset.selectItem(at: expectedPresetIndex)
+        }
         if selectedPreset != settings.preset {
             selectedPreset = settings.preset
-            switch settings.preset {
-            case .twentyTwentyTwenty: preset.selectItem(at: 0)
-            case .pomodoro: preset.selectItem(at: 1)
-            case .deepWork: preset.selectItem(at: 2)
-            case .custom: preset.selectItem(at: 3)
-            }
             focusMinutes.stringValue = String(format: "%g", settings.preset.focusSeconds / 60)
             breakSeconds.stringValue = String(format: "%g", settings.preset.shortBreakSeconds)
         }
@@ -427,7 +431,8 @@ final class PopoverViewController: NSViewController {
         languageButton.setAccessibilityLabel(L10n.language + " · " + L10n.languageTitle(language))
         let minutes = Int(min(max(0, record.totalFocusSeconds / 60), Double(Int32.max)))
         stats.stringValue = L10n.todayStats(minutes: minutes, completed: record.completedBreaks,
-                                          natural: record.naturalBreaks, blinks: record.blinkPromptsShown)
+                                          natural: record.naturalBreaks, blinks: record.blinkPromptsShown,
+                                          blocked: record.blockedExitAttempts)
         let conflict = nightShift && !settings.yieldToNightShift
         warningCard.isHidden = !emergency && !conflict
         warningText.isHidden = !conflict

@@ -75,7 +75,8 @@ let package = Package(
             dependencies: ["LumenCore", "LumenDisplay", "LumenSensors", "LumenInstanceLock"],
             exclude: ["SingleInstanceGuard.swift"],
             linkerSettings: [
-                .linkedFramework("AppKit"), .linkedFramework("QuartzCore"), .linkedFramework("ImageIO")
+                .linkedFramework("AppKit"), .linkedFramework("QuartzCore"), .linkedFramework("ImageIO"),
+                .linkedFramework("LocalAuthentication")
             ]
         ),
         .target(

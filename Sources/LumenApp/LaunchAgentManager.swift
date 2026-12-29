@@ -22,6 +22,7 @@ final class LaunchAgentManager {
 
     private let dryRun: Bool
     private var simulatedEnabled = false
+    private var simulatedKeepAlive = false
     private let fileManager = FileManager.default
 
     init(dryRun: Bool) { self.dryRun = dryRun }
@@ -36,9 +37,22 @@ final class LaunchAgentManager {
         dryRun ? simulatedEnabled : fileManager.fileExists(atPath: plistURL.path)
     }
 
-    func setEnabled(_ enabled: Bool) throws {
+    var isKeepAliveEnabled: Bool {
+        if dryRun {
+            return simulatedEnabled && simulatedKeepAlive
+        }
+        guard let data = try? Data(contentsOf: plistURL),
+              let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+              let keepAlive = dict["KeepAlive"] as? [String: Any] else {
+            return false
+        }
+        return (keepAlive["SuccessfulExit"] as? Bool) == false
+    }
+
+    func setEnabled(_ enabled: Bool, keepAliveOnAbnormalExit: Bool = false) throws {
         if dryRun {
             simulatedEnabled = enabled
+            simulatedKeepAlive = enabled && keepAliveOnAbnormalExit
             return
         }
 
@@ -50,7 +64,10 @@ final class LaunchAgentManager {
                 bundleURL: Bundle.main.bundleURL, homeDirectory: FileManager.default.homeDirectoryForCurrentUser
             )
             guard case .ready(let executableURL) = resolution else { throw Failure.notInstalled }
-            let data = try LaunchAgentSpec.renderPlistData(executablePath: executableURL.path)
+            let data = try LaunchAgentSpec.renderPlistData(
+                executablePath: executableURL.path,
+                keepAliveOnAbnormalExit: keepAliveOnAbnormalExit
+            )
             let previous = isEnabled ? try Data(contentsOf: url) : nil
             try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)

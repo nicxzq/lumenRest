@@ -150,6 +150,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     var onPickWallpaper: () -> Void = {}
     var onRemoveWallpaper: () -> Void = {}
     var onRevisitOnboarding: () -> Void = {}
+    var onConfigurePin: (NSWindow?, @escaping (String?) -> Void) -> Void = { _, done in done(nil) }
     private let wallpaperStore: WallpaperStore
     private let clock: LumenClock
     private let solarLocation: SolarLocation
@@ -979,11 +980,101 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
             toggle(L10n.emergencyShortcut, \.globalResetHotkeyEnabled),
             detail(L10n.emergencyShortcutHelp),
             toggle(L10n.launchAtLogin, \.launchAtLogin), startupNotice, guidance,
+            heading(L10n.parentLockSection)
+        ] + parentLockRows() + [
             heading(L10n.breakBackgroundSection)
         ] + wallpaperRows() + [
             heading(L10n.versionAndStorage),
             detail(L10n.versionLabel(version: version ?? L10n.developmentVersion, build: build)),
             detail("~/Library/Application Support/LumenRest"), finder, reset
+        ]
+    }
+
+    private func parentLockRows() -> [NSView] {
+        let methods = ParentAuthMethod.allCases
+        let enableSwitch = NSSwitch()
+        bind(enableSwitch) { owner, _ in
+            let wantEnabled = enableSwitch.state == .on
+            if wantEnabled && owner.settings.parentLock.authMethod == .pinOnly && !owner.settings.parentLock.hasPinConfigured {
+                owner.onConfigurePin(owner.window) { [weak owner] pin in
+                    guard let owner = owner else { return }
+                    if let pin = pin {
+                        owner.edit {
+                            _ = $0.parentLock.setPin(pin)
+                            $0.parentLock.isEnabled = true
+                        }
+                    } else {
+                        owner.refresh()
+                    }
+                }
+            } else {
+                owner.edit { $0.parentLock.isEnabled = wantEnabled }
+            }
+        }
+        refreshers.append { owner in enableSwitch.state = owner.settings.parentLock.isEnabled ? .on : .off }
+
+        let methodRow = choice(L10n.parentAuthMethod, L10n.parentAuthMethodOptions,
+                               get: { methods.firstIndex(of: $0.settings.parentLock.authMethod) ?? 0 }) { owner, index in
+            let selected = methods[index]
+            if selected == .pinOnly && !owner.settings.parentLock.hasPinConfigured {
+                owner.onConfigurePin(owner.window) { [weak owner] pin in
+                    guard let owner = owner else { return }
+                    if let pin = pin {
+                        owner.edit {
+                            _ = $0.parentLock.setPin(pin)
+                            $0.parentLock.authMethod = .pinOnly
+                        }
+                    } else {
+                        owner.refresh()
+                    }
+                }
+            } else {
+                owner.edit { $0.parentLock.authMethod = selected }
+            }
+        }
+
+        let setPinButton = ActionButton("") { [weak self] in
+            guard let self = self else { return }
+            self.onConfigurePin(self.window) { [weak self] pin in
+                guard let self = self, let pin = pin else { return }
+                self.edit { _ = $0.parentLock.setPin(pin) }
+            }
+        }
+        let clearPinButton = localizedButton({ L10n.parentPinClear }) { [weak self] in
+            self?.edit { $0.parentLock.clearPin() }
+        }
+        let pinActions = stack([setPinButton, clearPinButton, flexibleSpacer()], axis: .horizontal, spacing: 8)
+        let statusNote = detail("")
+
+        let breakEscapeSwitch = NSSwitch()
+        bind(breakEscapeSwitch) { owner, _ in
+            owner.edit { $0.parentLock.lockBreakEscape = breakEscapeSwitch.state == .on }
+        }
+        let keepAliveSwitch = NSSwitch()
+        bind(keepAliveSwitch) { owner, _ in
+            owner.edit { $0.parentLock.keepAliveOnForceQuit = keepAliveSwitch.state == .on }
+        }
+
+        refreshers.append { owner in
+            let lock = owner.settings.parentLock
+            setPinButton.title = lock.hasPinConfigured ? L10n.parentPinChange : L10n.parentPinSet
+            clearPinButton.isEnabled = lock.hasPinConfigured && !(lock.isEnabled && lock.authMethod == .pinOnly)
+            statusNote.stringValue = L10n.parentPinStatus(configured: lock.hasPinConfigured, method: lock.authMethod)
+            breakEscapeSwitch.state = lock.lockBreakEscape ? .on : .off
+            breakEscapeSwitch.isEnabled = lock.isEnabled
+            keepAliveSwitch.state = lock.keepAliveOnForceQuit ? .on : .off
+            keepAliveSwitch.isEnabled = lock.isEnabled
+        }
+
+        return [
+            row(L10n.enableParentLock, enableSwitch, width: 0),
+            methodRow,
+            pinActions,
+            statusNote,
+            row(L10n.parentLockBreakEscape, breakEscapeSwitch, width: 0),
+            detail(L10n.parentLockBreakEscapeHelp),
+            row(L10n.parentKeepAlive, keepAliveSwitch, width: 0),
+            detail(L10n.parentKeepAliveHelp)
         ]
     }
 
@@ -1088,6 +1179,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
         defaults.launchAtLogin = settings.launchAtLogin
         defaults.language = settings.language
         defaults.hasCompletedOnboarding = true
+        defaults.parentLock = settings.parentLock
         onChange(defaults, [:])
     }
 

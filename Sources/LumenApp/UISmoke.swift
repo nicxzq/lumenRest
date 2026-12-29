@@ -456,10 +456,12 @@ final class UISmoke {
 
     private func checkLongOverlay() {
         expect(app.smokeStatus.visibleOverlays == NSScreen.screens.count, "Enforced long overlay did not open")
+        expect(app.smokeOverlaySystemLocked, "Enforced overlay did not enable system presentation lock flag")
         for issue in app.smokeOverlayLayoutIssues { fail("Enforced long overlay: \(issue)") }
         measure("enforced long overlay")
         app.smokeReset()
         expect(app.smokeStatus.overlays == 0, "Emergency reset left overlay windows")
+        expect(!app.smokeOverlaySystemLocked, "Emergency reset left system presentation lock flag set")
         app.smokeSetCornerHUD()
         let fullscreen = SensorSnapshot(isFullscreenApp: true, isFrontmostExcluded: true)
         app.smokeAdvance(0, snapshot: fullscreen)
@@ -472,6 +474,44 @@ final class UISmoke {
             self.app.smokeAdvance(300)
             self.later(1) {
                 self.expect(self.app.smokeStatus.overlays == 0, "Corner HUD remained after fade")
+                self.checkParentLockFlow()
+            }
+        }
+    }
+
+    private func checkParentLockFlow() {
+        var lock = ParentLockConfig(isEnabled: true, authMethod: .pinOrSystemAuth, lockBreakEscape: true, keepAliveOnForceQuit: true)
+        expect(lock.setPin("2468"), "ParentLockConfig accepted test PIN")
+        app.smokeApplyParentLock(lock, launchAtLogin: true)
+        expect(app.smokeKeepAliveEnabled, "KeepAlive did not enable when parent lock and launchAtLogin enabled")
+
+        let baselineBlocked = app.smokeBlockedExitAttempts
+        app.smokeSetParentAuthResult(false)
+        expect(!app.smokeAttemptTermination(), "Parent lock did not block unauthenticated termination")
+        expect(app.smokeBlockedExitAttempts == baselineBlocked + 1, "Blocked termination did not increment counter")
+
+        app.smokeAttemptPause()
+        expect(app.smokeBlockedExitAttempts == baselineBlocked + 2, "Blocked pause did not increment counter")
+
+        // Enter an enforced break and verify escape requires parent auth
+        app.smokeAdvance(6)
+        app.smokeAdvance(10)
+        later(0.3) {
+            self.expect(self.app.smokeStatus.visibleOverlays == NSScreen.screens.count, "Parent-locked break overlay did not open")
+            for issue in self.app.smokeOverlayLayoutIssues { self.fail("Parent-locked overlay: \(issue)") }
+            self.app.smokeAttemptEscapeBreak()
+            self.expect(self.app.smokeStatus.visibleOverlays == NSScreen.screens.count,
+                        "Rejected parent auth closed break overlay")
+            self.expect(self.app.smokeBlockedExitAttempts == baselineBlocked + 3,
+                        "Blocked break escape did not increment counter")
+
+            self.app.smokeSetParentAuthResult(true)
+            self.app.smokeAttemptEscapeBreak()
+            self.later(0.5) {
+                self.expect(self.app.smokeStatus.overlays == 0 && !self.app.smokeOverlaySystemLocked,
+                            "Approved parent auth did not close break overlay and clear system lock")
+                self.app.smokeSetParentAuthResult(nil)
+                self.app.smokeApplyParentLock(ParentLockConfig(), launchAtLogin: false)
                 self.measure("all windows released")
                 self.finish()
             }

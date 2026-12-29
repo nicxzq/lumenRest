@@ -59,7 +59,7 @@ swiftc "${OPT_FLAGS[@]}" \
 swiftc "${OPT_FLAGS[@]}" \
   -I "$MOD_DIR" -L "$OUT_DIR" \
   -lLumenSensors -lLumenDisplay -lLumenCore \
-  "${DISPLAY_FRAMEWORKS[@]}" "${SENSOR_FRAMEWORKS[@]}" -framework QuartzCore -framework ImageIO \
+  "${DISPLAY_FRAMEWORKS[@]}" "${SENSOR_FRAMEWORKS[@]}" -framework QuartzCore -framework ImageIO -framework LocalAuthentication \
   -target "$TARGET" \
   -o "${OUT_DIR}/LumenApp" \
   Sources/LumenApp/*.swift

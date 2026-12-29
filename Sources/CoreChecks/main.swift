@@ -857,6 +857,7 @@ testWallpaperSizing()
 #if os(macOS)
 testSingleInstanceLock()
 #endif
+testParentLockAndKeepAlive()
 
 do {
     var calendar = Calendar(identifier: .gregorian)
@@ -959,6 +960,103 @@ do {
           "Legacy settings JSON without solarCoordinates decodes as nil")
 } catch {
     check(false, "Solar settings checks threw: \(error)")
+}
+
+func testParentLockAndKeepAlive() {
+    // 1. RFC 6234 SHA-256 test vectors
+    check(ParentLockConfig.sha256Hex(Data()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "SHA-256 matches empty vector")
+    check(ParentLockConfig.sha256Hex(Data("abc".utf8)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "SHA-256 matches 'abc' vector")
+
+    // 2. PIN format validation
+    check(ParentLockConfig.isValidPinFormat("1234") && ParentLockConfig.isValidPinFormat("12345678"),
+          "Valid 4..8 digit ASCII PINs are accepted")
+    check(!ParentLockConfig.isValidPinFormat("")
+          && !ParentLockConfig.isValidPinFormat("123")
+          && !ParentLockConfig.isValidPinFormat("123456789")
+          && !ParentLockConfig.isValidPinFormat("12a4")
+          && !ParentLockConfig.isValidPinFormat("１２３４"),
+          "Invalid PIN formats are rejected")
+
+    // 3. PIN hashing, verification, clearPin, and isEffectivelyActive
+    var lock = ParentLockConfig(isEnabled: true, authMethod: .pinOnly)
+    check(!lock.isEffectivelyActive, "pinOnly without configured PIN is not effectively active")
+    check(lock.setPin("2468") && lock.hasPinConfigured, "Setting a valid PIN succeeds")
+    check(lock.isEffectivelyActive, "pinOnly with PIN is effectively active")
+    check(lock.verifyPin("2468") && !lock.verifyPin("2469") && !lock.verifyPin(""),
+          "PIN verification accepts exact match and rejects mismatch/empty")
+    lock.clearPin()
+    check(!lock.hasPinConfigured && !lock.verifyPin("2468") && !lock.isEffectivelyActive,
+          "Clearing PIN invalidates verification and deactivates pinOnly")
+    lock.authMethod = .systemAuthOnly
+    check(lock.isEffectivelyActive, "systemAuthOnly is active without PIN")
+    lock.authMethod = .pinOrSystemAuth
+    check(lock.isEffectivelyActive, "pinOrSystemAuth is active with or without PIN")
+
+    // 4. LumenSettings & DailyRecord JSON compatibility
+    do {
+        var cfg = ParentLockConfig(isEnabled: true, authMethod: .pinOrSystemAuth, lockBreakEscape: true, keepAliveOnForceQuit: true)
+        _ = cfg.setPin("1357")
+        let settings = LumenSettings(parentLock: cfg)
+        let encoded = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(LumenSettings.self, from: encoded)
+        check(decoded.parentLock == cfg && decoded.parentLock.verifyPin("1357"),
+              "LumenSettings round-trips ParentLockConfig")
+
+        let legacySettings = try JSONDecoder().decode(LumenSettings.self, from: Data("{}".utf8))
+        check(legacySettings.parentLock == ParentLockConfig(),
+              "Legacy settings JSON defaults ParentLockConfig")
+
+        let cal = makeCalendar()
+        var store = StatsStore(initialDate: makeDate(year: 2026, month: 12, day: 29, hour: 10, minute: 0, calendar: cal), calendar: cal)
+        store.currentDay.blockedExitAttempts = 3
+        let statsData = try store.encodeJSON()
+        let decodedStats = try StatsStore.decodeJSON(statsData)
+        check(decodedStats.currentDay.blockedExitAttempts == 3,
+              "StatsStore round-trips blockedExitAttempts")
+
+        let legacyRecordJSON = Data("{\"dayKey\":\"2026-12-29\"}".utf8)
+        let legacyRecord = try JSONDecoder().decode(DailyRecord.self, from: legacyRecordJSON)
+        check(legacyRecord.blockedExitAttempts == 0,
+              "Legacy DailyRecord decodes blockedExitAttempts as 0")
+    } catch {
+        check(false, "ParentLock JSON round-trip threw: \(error)")
+    }
+
+    // 5. LaunchAgentSpec KeepAlive on abnormal exit
+    do {
+        let path = "/Applications/LumenRest.app/Contents/MacOS/LumenApp"
+        let data = try LaunchAgentSpec.renderPlistData(executablePath: path, keepAliveOnAbnormalExit: true)
+        let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary
+        check(plist?.isEqual(to: [
+            "Label": "com.lumenrest.app",
+            "ProgramArguments": [path],
+            "RunAtLoad": true,
+            "KeepAlive": ["SuccessfulExit": false],
+            "ThrottleInterval": 5,
+            "ProcessType": "Interactive",
+            "LimitLoadToSessionType": "Aqua"
+        ]) == true, "LaunchAgent plist encodes KeepAlive SuccessfulExit=false and ThrottleInterval=5")
+    } catch {
+        check(false, "LaunchAgent KeepAlive plist check threw: \(error)")
+    }
+
+    // 6. FocusEngine.resumeBreak
+    let cal = makeCalendar()
+    let clock = ManualClock(currentDate: makeDate(year: 2026, month: 12, day: 29, hour: 11, minute: 0, calendar: cal), calendar: cal)
+    let engine = FocusEngine(clock: clock)
+    engine.resumeBreak(kind: .long, remainingSeconds: 45, totalSeconds: 300)
+    if case let .onBreak(kind, remaining, total, _, _) = engine.phase {
+        check(kind == .long && abs(remaining - 45) < 0.001 && abs(total - 300) < 0.001,
+              "FocusEngine.resumeBreak restores active break phase and remaining duration")
+    } else {
+        check(false, "FocusEngine.resumeBreak did not enter .onBreak")
+    }
+    clock.advance(by: 45)
+    engine.tick(idleSeconds: 0)
+    check(engine.phase == .focusing && engine.stats.currentDay.completedBreaks == 1,
+          "Resumed break completes after remaining duration")
 }
 
 if failedChecks == 0 {

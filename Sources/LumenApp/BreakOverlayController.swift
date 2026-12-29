@@ -7,10 +7,12 @@ final class BreakOverlayController {
         let kind: BreakKind
         let presentation: BreakPresentation
         let controls: BreakControls
+        let parentLockProtected: Bool
         let frames: [NSRect]
         let safeFrames: [NSRect]
     }
 
+    private let allowSystemPresentationLock: Bool
     var onAction: (BreakAction) -> Void = { _ in }
     private var panels: [Int: RestPanel] = [:]
     private var retiring: [Int: RestPanel] = [:]
@@ -20,6 +22,12 @@ final class BreakOverlayController {
     var onPickWallpaper: () -> Void = {}
     private var backdrops: [BreakBackdropHostView] = []
     private var background: Background?
+    private var strictLockActive = false
+    private var authSuspended = false
+    private(set) var isSystemPresentationLocked = false
+    private var spaceObserver: NSObjectProtocol?
+    private var activeAppObserver: NSObjectProtocol?
+    private var reasserting = false
 
     private struct Background: Equatable {
         let style: BreakBackgroundStyle
@@ -40,18 +48,28 @@ final class BreakOverlayController {
     var visibleCount: Int { panels.values.filter(\.isVisible).count }
     var canReceiveEscape: Bool { panels[0]?.isKeyWindow == true }
 
-    init() {
+    init(allowSystemPresentationLock: Bool = true) {
+        self.allowSystemPresentationLock = allowSystemPresentationLock
         clockFormat.setLocalizedDateFormatFromTemplate("HHmm")
     }
 
+    deinit {
+        removeWorkspaceObservers()
+        if isSystemPresentationLocked && allowSystemPresentationLock {
+            NSApp.presentationOptions = []
+        }
+    }
+
     func update(kind: BreakKind, remaining: Double, total: Double, presentation: BreakPresentation,
-                controls: BreakControls, date: Date, calendar: Calendar,
+                controls: BreakControls, parentLockProtected: Bool = false,
+                date: Date, calendar: Calendar,
                 backgroundStyle: BreakBackgroundStyle, wallpaperFilename: String?, maxPixelSize: Int,
                 wallpaperLoader: (String?, Int) -> CGImage?) {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { close(animated: false); return }
         let full = presentation != .cornerHUD
         let next = Layout(kind: kind, presentation: presentation, controls: controls,
+                          parentLockProtected: parentLockProtected,
                           frames: screens.map(\.frame), safeFrames: screens.map(\.visibleFrame))
         let rebuild = layout != next
         if rebuild {
@@ -79,7 +97,10 @@ final class BreakOverlayController {
     }
 
     private func build(_ layout: Layout, full: Bool, elapsed: Double) {
-        let face = BreakFace(kind: layout.kind, full: full, controls: layout.controls, elapsed: elapsed)
+        let strictLock = full && (layout.controls != .skippable || layout.parentLockProtected)
+        strictLockActive = strictLock
+        let face = BreakFace(kind: layout.kind, full: full, controls: layout.controls,
+                             parentLockProtected: layout.parentLockProtected, elapsed: elapsed)
         face.onAction = { [weak self] action in self?.onAction(action) }
         face.onBackground = { [weak self] in self?.onChangeBackground($0) }
         face.onPickWallpaper = { [weak self] in self?.onPickWallpaper() }
@@ -89,7 +110,8 @@ final class BreakOverlayController {
             let main = index == 0
             let safe = layout.safeFrames[index]
             let cardFrame = NSRect(x: safe.maxX - 306, y: safe.maxY - 150, width: 288, height: 132)
-            let panel = RestPanel(frame: full ? frame : cardFrame, acceptsKeyboard: full && main)
+            let panel = RestPanel(frame: full ? frame : cardFrame, acceptsKeyboard: full && main,
+                                  strictLock: strictLock)
             panel.hasShadow = !full
             if full {
                 let sky = BreakBackdropHostView()
@@ -103,6 +125,9 @@ final class BreakOverlayController {
             }
             panels[index] = panel
             if full && main {
+                if strictLock && allowSystemPresentationLock {
+                    NSApp.activate(ignoringOtherApps: true)
+                }
                 panel.makeKeyAndOrderFront(nil)
                 panel.orderFrontRegardless()
                 panel.makeKey()
@@ -110,7 +135,13 @@ final class BreakOverlayController {
                 panel.orderFrontRegardless()
             }
         }
-        if full && layout.controls == .skippable {
+        if full {
+            installWorkspaceObservers()
+            if strictLock {
+                applyPresentationLock(true)
+            }
+        }
+        if full && layout.controls == .skippable && !layout.parentLockProtected {
             escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self = self, let main = self.panels[0],
                       (event.window === main || main.isKeyWindow), event.keyCode == 53 else { return event }
@@ -122,6 +153,86 @@ final class BreakOverlayController {
                     self.previousEscape = event.timestamp
                 }
                 return nil
+            }
+        }
+    }
+
+    func setAuthOverlaySuspended(_ suspended: Bool) {
+        authSuspended = suspended
+        for panel in panels.values {
+            panel.setShieldSuspended(suspended)
+        }
+        if suspended {
+            if isSystemPresentationLocked && allowSystemPresentationLock {
+                NSApp.presentationOptions = []
+            }
+        } else if strictLockActive && !panels.isEmpty {
+            applyPresentationLock(true)
+            reassertOverlayOrder()
+        }
+    }
+
+    private func applyPresentationLock(_ locked: Bool) {
+        isSystemPresentationLocked = locked
+        guard allowSystemPresentationLock else { return }
+        if locked {
+            NSApp.activate(ignoringOtherApps: true)
+            NSApp.presentationOptions = [
+                .hideDock,
+                .hideMenuBar,
+                .disableProcessSwitching,
+                .disableForceQuit,
+                .disableHideApplication,
+                .disableAppleMenu,
+                .disableSessionTermination
+            ]
+        } else {
+            NSApp.presentationOptions = []
+        }
+    }
+
+    private func installWorkspaceObservers() {
+        removeWorkspaceObservers()
+        let center = NSWorkspace.shared.notificationCenter
+        spaceObserver = center.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.reassertOverlayOrder()
+        }
+        activeAppObserver = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self = self, self.strictLockActive, !self.authSuspended else { return }
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if app?.processIdentifier != getpid() {
+                self.reassertOverlayOrder()
+            }
+        }
+    }
+
+    private func removeWorkspaceObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        if let spaceObserver = spaceObserver { center.removeObserver(spaceObserver) }
+        if let activeAppObserver = activeAppObserver { center.removeObserver(activeAppObserver) }
+        spaceObserver = nil
+        activeAppObserver = nil
+    }
+
+    private func reassertOverlayOrder() {
+        guard !reasserting, !panels.isEmpty, !authSuspended else { return }
+        reasserting = true
+        defer { reasserting = false }
+        if strictLockActive {
+            applyPresentationLock(true)
+        }
+        for index in panels.keys.sorted() {
+            guard let panel = panels[index] else { continue }
+            if index == 0 && panel.canBecomeKey {
+                panel.makeKeyAndOrderFront(nil)
+                panel.orderFrontRegardless()
+                panel.makeKey()
+            } else {
+                panel.orderFrontRegardless()
             }
         }
     }
@@ -145,6 +256,10 @@ final class BreakOverlayController {
     }
 
     func close(animated: Bool = true) {
+        removeWorkspaceObservers()
+        strictLockActive = false
+        authSuspended = false
+        applyPresentationLock(false)
         if let monitor = escapeMonitor { NSEvent.removeMonitor(monitor) }
         escapeMonitor = nil
         previousEscape = nil
@@ -197,26 +312,31 @@ private final class BreakFace: NSView {
     private var pill: NSView?
     private var foot: NSView?
 
-    init(kind: BreakKind, full: Bool, controls: BreakControls, elapsed: Double) {
+    init(kind: BreakKind, full: Bool, controls: BreakControls, parentLockProtected: Bool, elapsed: Double) {
         self.kind = kind
         self.full = full
-        allowsPicking = controls == .skippable
+        allowsPicking = controls == .skippable && !parentLockProtected
         time = label(size: full ? 64 : 26, weight: .light, color: full ? .white : .labelColor, digits: true)
         feedback = label(size: 11, color: full ? .white : .labelColor)
         super.init(frame: .zero)
         let buttons: [NSView]
-        switch controls {
-        case .skippable:
-            let common = [button({ L10n.skipBreak }, .skip), button({ full ? L10n.finishBreak : L10n.completeBreak }, .finish)]
-            buttons = full ? [button({ L10n.snoozeOneMinute }, .snooze(60))] + common : common
-        case .enforced(let duration):
-            let escape = HoldEscapeButton(duration: duration)
-            escape.onComplete = { [weak self] held in self?.onAction(.escape(held)) }
-            hold = escape
-            buttons = full && kind == .long ? [escape, button({ L10n.lockAndStand }, .lockScreen)] : [escape]
+        if full && parentLockProtected {
+            let unlock = button({ L10n.parentUnlockBreak }, .escape(.infinity))
+            buttons = kind == .long ? [unlock, button({ L10n.lockAndStand }, .lockScreen)] : [unlock]
+        } else {
+            switch controls {
+            case .skippable:
+                let common = [button({ L10n.skipBreak }, .skip), button({ full ? L10n.finishBreak : L10n.completeBreak }, .finish)]
+                buttons = full ? [button({ L10n.snoozeOneMinute }, .snooze(60))] + common : common
+            case .enforced(let duration):
+                let escape = HoldEscapeButton(duration: duration)
+                escape.onComplete = { [weak self] held in self?.onAction(.escape(held)) }
+                hold = escape
+                buttons = full && kind == .long ? [escape, button({ L10n.lockAndStand }, .lockScreen)] : [escape]
+            }
         }
         let actions = stack(buttons, axis: .horizontal, spacing: 9)
-        if full {
+        if full && !parentLockProtected {
             let divider = DividerView(vertical: true)
             divider.heightAnchor.constraint(equalToConstant: 16).isActive = true
             let picker = CapsuleActionButton()

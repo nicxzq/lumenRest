@@ -199,10 +199,68 @@ enum L10n {
     static var resetSettingsMessage: String { tr("此操作会清除自定义白名单和显示器校准，并恢复应用内所有偏好设置（保留系统登录启动项）。", "This clears custom allowlists and display calibrations, and restores app preferences. Your macOS login item is kept.") }
     static var resetSettingsConfirm: String { tr("恢复默认", "Restore Defaults") }
     static var cancel: String { tr("取消", "Cancel") }
+    static var save: String { tr("保存", "Save") }
     static var emergencyShortcut: String { tr("全局应急复位热键", "Global emergency reset shortcut") }
     static var emergencyShortcutHelp: String { tr("按 ⌘⌃⌥R 立即恢复系统色彩并关闭休息遮罩。", "Press ⌘⌃⌥R to restore system colors and close break overlays.") }
     static var launchAtLogin: String { tr("登录时启动 LumenRest", "Launch LumenRest at login") }
     static var launchAgentNeedsInstall: String { tr("请先将 LumenRest.app 拖入 /Applications，再开启登录时启动。", "Move LumenRest.app to /Applications before enabling launch at login.") }
+
+    // MARK: - Parent Lock
+
+    static var parentLockSection: String { tr("家长锁与防绕过", "Parent Lock & Protection") }
+    static var enableParentLock: String { tr("启用家长锁", "Enable Parent Lock") }
+    static var parentAuthMethod: String { tr("验证方式", "Authentication method") }
+    static var parentAuthMethodOptions: [String] {
+        [
+            tr("PIN 码或系统验证", "PIN or Touch ID / Password"),
+            tr("仅独立 PIN 码", "PIN only"),
+            tr("仅 Touch ID / 系统密码", "Touch ID / Password only")
+        ]
+    }
+    static var parentPinSet: String { tr("设置 PIN 码…", "Set PIN…") }
+    static var parentPinChange: String { tr("修改 PIN 码…", "Change PIN…") }
+    static var parentPinClear: String { tr("清除 PIN 码", "Clear PIN") }
+    static var parentLockBreakEscape: String { tr("休息期间锁定提前退出", "Require unlock to exit breaks early") }
+    static var parentLockBreakEscapeHelp: String {
+        tr("开启后，全屏休息将禁用双按 Esc 与直接跳过，并阻止切屏绕过。",
+           "Blocks double-Esc, skipping, and Space switching during fullscreen breaks until unlocked.")
+    }
+    static var parentKeepAlive: String { tr("防强杀自动恢复（launchd）", "Auto-restart if force-quit (launchd)") }
+    static var parentKeepAliveHelp: String {
+        tr("需安装于「应用程序」并开启登录时启动。被强杀后自动拉起并续接未完成的休息；经家长验证正常退出不会重启。",
+           "Requires app in Applications and Launch at login. Restarts and resumes active breaks after force-quit; authorized quit stays closed.")
+    }
+    static func parentPinStatus(configured: Bool, method: ParentAuthMethod) -> String {
+        let pinState = configured ? tr("已设置 PIN 码", "PIN configured") : tr("未设置 PIN 码", "No PIN set")
+        let methodDesc: String
+        switch method {
+        case .pinOrSystemAuth:
+            methodDesc = configured
+                ? tr("支持 PIN 码或 Touch ID / 系统密码", "PIN or Touch ID / system password")
+                : tr("当前未设 PIN，将使用 Touch ID / 系统密码", "Uses Touch ID / system password until PIN is set")
+        case .pinOnly:
+            methodDesc = tr("仅使用独立 PIN 码验证", "PIN only")
+        case .systemAuthOnly:
+            methodDesc = tr("仅使用 Touch ID / 系统密码验证", "Touch ID / system password only")
+        }
+        return "\(pinState) · \(methodDesc)"
+    }
+    static var parentAuthTitle: String { tr("家长验证", "Parent Authentication") }
+    static var parentAuthQuitReason: String { tr("退出 LumenRest 需要家长验证", "Authenticate as parent to quit LumenRest") }
+    static var parentAuthPreferencesReason: String { tr("修改偏好设置需要家长验证", "Authenticate as parent to open Settings") }
+    static var parentAuthModifyReason: String { tr("修改保护设置需要家长验证", "Authenticate as parent to change protection settings") }
+    static var parentAuthBreakReason: String { tr("提前结束本次休息需要家长验证", "Authenticate as parent to exit this break early") }
+    static var parentAuthUseSystem: String { tr("Touch ID / 系统密码", "Touch ID / Password") }
+    static var parentAuthVerify: String { tr("验证", "Verify") }
+    static var parentPinPlaceholder: String { tr("输入 4–8 位数字 PIN 码", "Enter 4–8 digit PIN") }
+    static var parentPinIncorrect: String { tr("PIN 码不正确，请重试。", "Incorrect PIN. Try again.") }
+    static var parentPinSetupTitle: String { tr("设置家长 PIN 码", "Set Parent PIN") }
+    static var parentPinEnterNew: String { tr("输入 4–8 位数字 PIN 码", "Enter 4–8 digit PIN") }
+    static var parentPinConfirm: String { tr("再次输入 PIN 码确认", "Confirm PIN") }
+    static var parentPinFormatError: String { tr("请输入 4 至 8 位纯数字 PIN 码。", "Enter a 4 to 8 digit numeric PIN.") }
+    static var parentPinMismatch: String { tr("两次输入的 PIN 码不一致。", "PIN entries do not match.") }
+    static var parentAuthCancelled: String { tr("未通过家长验证", "Parent authentication cancelled") }
+    static var parentUnlockBreak: String { tr("家长解锁退出", "Parent unlock") }
 
     // MARK: - Break reminders and overlays
 
@@ -322,10 +380,12 @@ enum L10n {
          (onboardingBreakTitle, onboardingBreakBody)]
     }
 
-    static func todayStats(minutes: Int, completed: Int, natural: Int, blinks: Int) -> String {
+    static func todayStats(minutes: Int, completed: Int, natural: Int, blinks: Int, blocked: Int = 0) -> String {
         let duration = "\(minutes / 60)h \(minutes % 60)m"
-        return tr("\(todayEyeTime)  \(duration)\n休息 \(completed)  ·  离开 \(natural)  ·  眨眼 \(blinks)",
-                  "\(todayEyeTime)  \(duration)\nBreaks \(completed)  ·  Time away \(natural)  ·  Blink reminders \(blinks)")
+        let blockedZh = blocked > 0 ? "  ·  拦截 \(blocked)" : ""
+        let blockedEn = blocked > 0 ? "  ·  Blocked \(blocked)" : ""
+        return tr("\(todayEyeTime)  \(duration)\n休息 \(completed)  ·  离开 \(natural)  ·  眨眼 \(blinks)\(blockedZh)",
+                  "\(todayEyeTime)  \(duration)\nBreaks \(completed)  ·  Time away \(natural)  ·  Blink reminders \(blinks)\(blockedEn)")
     }
 
     static func effectiveIdleThreshold(minutes: Double) -> String {

@@ -23,19 +23,27 @@ class ActionButton: NSButton {
 
 final class RestPanel: NSPanel {
     private let acceptsKeyboard: Bool
+    private let strictLock: Bool
     override var canBecomeKey: Bool { acceptsKeyboard }
+    override var canBecomeMain: Bool { strictLock && acceptsKeyboard }
 
-    init(frame: NSRect, acceptsKeyboard: Bool = false) {
+    init(frame: NSRect, acceptsKeyboard: Bool = false, strictLock: Bool = false) {
         self.acceptsKeyboard = acceptsKeyboard
-        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
-                   backing: .buffered, defer: false)
-        level = .screenSaver
+        self.strictLock = strictLock
+        let style: NSWindow.StyleMask = strictLock ? [.borderless] : [.borderless, .nonactivatingPanel]
+        super.init(contentRect: frame, styleMask: style, backing: .buffered, defer: false)
+        level = strictLock ? NSWindow.Level(rawValue: Int(CGShieldingWindowLevel())) : .screenSaver
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isReleasedWhenClosed = false
         isOpaque = false
         backgroundColor = .clear
         hidesOnDeactivate = false
         hasShadow = !acceptsKeyboard
+    }
+
+    func setShieldSuspended(_ suspended: Bool) {
+        guard strictLock else { return }
+        level = suspended ? .floating : NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
     }
 
     func dispose() {

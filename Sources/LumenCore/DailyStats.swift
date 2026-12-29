@@ -8,6 +8,7 @@ public struct DailyRecord: Equatable, Codable {
     public var skippedBreaks: Int
     public var naturalBreaks: Int
     public var blinkPromptsShown: Int
+    public var blockedExitAttempts: Int
 
     public init(
         dayKey: String,
@@ -16,7 +17,8 @@ public struct DailyRecord: Equatable, Codable {
         completedBreaks: Int = 0,
         skippedBreaks: Int = 0,
         naturalBreaks: Int = 0,
-        blinkPromptsShown: Int = 0
+        blinkPromptsShown: Int = 0,
+        blockedExitAttempts: Int = 0
     ) {
         self.dayKey = dayKey
         self.firstActivityTimestamp = firstActivityTimestamp
@@ -25,6 +27,19 @@ public struct DailyRecord: Equatable, Codable {
         self.skippedBreaks = skippedBreaks
         self.naturalBreaks = naturalBreaks
         self.blinkPromptsShown = blinkPromptsShown
+        self.blockedExitAttempts = blockedExitAttempts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        dayKey = try values.decode(String.self, forKey: .dayKey)
+        firstActivityTimestamp = try values.decodeIfPresent(Date.self, forKey: .firstActivityTimestamp)
+        totalFocusSeconds = try values.decodeIfPresent(Double.self, forKey: .totalFocusSeconds) ?? 0
+        completedBreaks = try values.decodeIfPresent(Int.self, forKey: .completedBreaks) ?? 0
+        skippedBreaks = try values.decodeIfPresent(Int.self, forKey: .skippedBreaks) ?? 0
+        naturalBreaks = try values.decodeIfPresent(Int.self, forKey: .naturalBreaks) ?? 0
+        blinkPromptsShown = try values.decodeIfPresent(Int.self, forKey: .blinkPromptsShown) ?? 0
+        blockedExitAttempts = try values.decodeIfPresent(Int.self, forKey: .blockedExitAttempts) ?? 0
     }
 }
 
