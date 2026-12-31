@@ -1028,16 +1028,19 @@ func testParentLockAndKeepAlive() {
     do {
         let path = "/Applications/LumenRest.app/Contents/MacOS/LumenApp"
         let data = try LaunchAgentSpec.renderPlistData(executablePath: path, keepAliveOnAbnormalExit: true)
-        let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary
-        check(plist?.isEqual(to: [
-            "Label": "com.lumenrest.app",
-            "ProgramArguments": [path],
-            "RunAtLoad": true,
-            "KeepAlive": ["SuccessfulExit": false],
-            "ThrottleInterval": 5,
-            "ProcessType": "Interactive",
-            "LimitLoadToSessionType": "Aqua"
-        ]) == true, "LaunchAgent plist encodes KeepAlive SuccessfulExit=false and ThrottleInterval=5")
+        let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        let keepAlive = plist?["KeepAlive"] as? [String: Bool]
+        check(
+            plist?.count == 7
+                && plist?["Label"] as? String == "com.lumenrest.app"
+                && plist?["ProgramArguments"] as? [String] == [path]
+                && plist?["RunAtLoad"] as? Bool == true
+                && keepAlive == ["SuccessfulExit": false]
+                && plist?["ThrottleInterval"] as? Int == 5
+                && plist?["ProcessType"] as? String == "Interactive"
+                && plist?["LimitLoadToSessionType"] as? String == "Aqua",
+            "LaunchAgent plist encodes KeepAlive SuccessfulExit=false and ThrottleInterval=5"
+        )
     } catch {
         check(false, "LaunchAgent KeepAlive plist check threw: \(error)")
     }
