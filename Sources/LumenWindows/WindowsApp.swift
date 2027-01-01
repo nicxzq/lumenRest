@@ -55,7 +55,9 @@ final class WindowsApp {
     private var disconnected = false
     private var meeting = false
     private var colorReset = false
-    private var solarTimesAvailable = false
+    private let solarLocation = WindowsSolarLocation()
+    private var solarSource = WindowsSolarLocation.Source.disabled
+    private var solarTimes: (sunrise: Int, sunset: Int)?
     private var displayRefreshAt: Double?
     private var menuOpen = false
     private var lastEscape = -Double.infinity
@@ -132,7 +134,7 @@ final class WindowsApp {
     }
 
     func stop() {
-        if !launchSmoke { WindowsSolarLocation.shared.setEnabled(false) }
+        solarLocation.configure(enabled: false, manual: nil, allowIP: false, now: 0)
         if !launchSmoke { preferencesWindow.close() }
         eyeShield.restore()
         rest.close()
@@ -292,6 +294,7 @@ final class WindowsApp {
     }
 
     private func render(rebuild: Bool = false) {
+        updateSolarSchedule()
         updateEyeShield(rebuild: rebuild)
         updateTray()
         guard !suspended else { rest.close(); return }
@@ -385,7 +388,7 @@ final class WindowsApp {
         if rebuild { eyeShield.restore() }
         let date = clock.currentDate
         let calendar = clock.calendar
-        let model = EyeShieldModel(config: effectiveEyeShieldConfig(at: date, calendar: calendar))
+        let model = EyeShieldModel(config: effectiveEyeShieldConfig())
         eyeShield.apply(model.evaluate(at: date, calendar: calendar))
     }
 
@@ -395,21 +398,22 @@ final class WindowsApp {
     }
 
     private func updateSolarLocation() {
-        WindowsSolarLocation.shared.setEnabled(usesSolarSchedule && settings.eyeShieldConfig.isEnabled)
-        if !usesSolarSchedule || !settings.eyeShieldConfig.isEnabled { solarTimesAvailable = false }
+        solarLocation.configure(enabled: !launchSmoke && usesSolarSchedule && settings.eyeShieldConfig.isEnabled,
+                                manual: settings.solarCoordinates, allowIP: settings.windowsSolarIPFallbackEnabled,
+                                now: clock.monotonicSeconds)
     }
 
-    private func effectiveEyeShieldConfig(at date: Date, calendar: Calendar) -> EyeShieldConfig {
+    private func updateSolarSchedule() {
+        (solarTimes, solarSource) = solarLocation.resolve(at: clock.currentDate, calendar: clock.calendar,
+                                                           now: clock.monotonicSeconds, active: !suspended)
+        if preferencesWindow.isOpen {
+            preferencesWindow.updateSolarSource(solarSource.label(in: settings.language.resolved()))
+        }
+    }
+
+    private func effectiveEyeShieldConfig() -> EyeShieldConfig {
         var config = settings.eyeShieldConfig
-        guard usesSolarSchedule, config.isEnabled else { return config }
-        let savedTimes: (sunrise: Int, sunset: Int)? = {
-            guard let coords = settings.solarCoordinates, coords.isValid else { return nil }
-            return SolarSchedule.times(at: date, calendar: calendar,
-                                       latitude: coords.latitude, longitude: coords.longitude)
-        }()
-        let times = savedTimes ?? WindowsSolarLocation.shared.times(at: date, calendar: calendar)
-        solarTimesAvailable = times != nil
-        if let times = times {
+        if let times = solarTimes, usesSolarSchedule, config.isEnabled {
             var schedule = settings.timedSchedule
             schedule.nightStartMinute = times.sunset
             schedule.nightEndMinute = times.sunrise
@@ -519,7 +523,8 @@ final class WindowsApp {
             }
             try self.commitSettings(updated)
         }
-        if !opened { report(tr("Could not open settings", "无法打开设置窗口")) }
+        if opened { preferencesWindow.updateSolarSource(solarSource.label(in: settings.language.resolved())) }
+        else { report(tr("Could not open settings", "无法打开设置窗口")) }
     }
 
     func trayEvent(_ location: WPARAM, _ parameter: LPARAM) {
@@ -637,7 +642,7 @@ final class WindowsApp {
                 self.render()
             }
             if let color = submenu(tr("Color and brightness", "色温与亮度"), parent: preferences) {
-                var displayConfig = effectiveEyeShieldConfig(at: clock.currentDate, calendar: clock.calendar)
+                var displayConfig = effectiveEyeShieldConfig()
                 displayConfig.isEnabled = true
                 if case .manual = displayConfig.mode { displayConfig.darkRoomCouplingEnabled = false }
                 let reading = EyeShieldModel(config: displayConfig)
@@ -665,8 +670,8 @@ final class WindowsApp {
                         $0.applyEyeShieldScheduleKind(3, fallbackManual: (reading.kelvin, reading.brightness))
                     }
                 }
-                if usesSolarSchedule && settings.eyeShieldConfig.isEnabled && !solarTimesAvailable {
-                    item(color, tr("Using fixed times until a solar schedule is available", "日出日落时间不可用时沿用固定时段"))
+                if usesSolarSchedule && settings.eyeShieldConfig.isEnabled {
+                    item(color, solarSource.label(in: settings.language.resolved()))
                 }
                 item(color, tr("Wake-up anchor", "起床时间锚定"), enabled: editable, checked: !manual && !scheduled) {
                     self.changeSettings {

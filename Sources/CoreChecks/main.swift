@@ -950,12 +950,15 @@ do {
     // Saved solarCoordinates round-trip & legacy JSON compatibility
     var withCoords = settings
     withCoords.solarCoordinates = SolarCoordinates(latitude: 28.2282, longitude: 112.9388, label: "长沙")
+    withCoords.windowsSolarIPFallbackEnabled = true
     let coordsJSON = try JSONEncoder().encode(withCoords)
     let decodedWithCoords = try JSONDecoder().decode(LumenSettings.self, from: coordsJSON)
     check(decodedWithCoords.solarCoordinates == withCoords.solarCoordinates,
           "solarCoordinates round-trips through JSON")
     let legacyJSON = Data("{\"useSolarSchedule\":true}".utf8)
     let decodedLegacy = try JSONDecoder().decode(LumenSettings.self, from: legacyJSON)
+    check(decodedWithCoords.windowsSolarIPFallbackEnabled && !decodedLegacy.windowsSolarIPFallbackEnabled,
+          "Windows IP fallback opt-in persists and defaults off in legacy settings")
     check(decodedLegacy.solarCoordinates == nil,
           "Legacy settings JSON without solarCoordinates decodes as nil")
 } catch {

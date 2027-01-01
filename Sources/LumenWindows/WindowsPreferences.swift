@@ -21,10 +21,11 @@ private let preferencesProcedure: WNDPROC = { window, message, wParam, lParam in
 /// Retain one instance in the app and call its methods on the Win32 message thread.
 final class WindowsPreferences {
     private enum Page: Int, CaseIterable {
-        case rhythm, reminders, breakPolicy, eyeShield, wakeUp, timed, exclusions, general
+        case rhythm, reminders, breakPolicy, eyeShield, wakeUp, timed, exclusions, general, solar
     }
 
     private enum Command: Int32 {
+        case solarInput = 104, solarIP = 105
         case save = 1, cancel = 2, sidebar = 100, back = 101, wallpaperPreview = 102, wallpaperMotion = 103
     }
 
@@ -50,6 +51,8 @@ final class WindowsPreferences {
     private var rowHeight: Int32 = 0
     private var currentPage: Page = .rhythm
     private var sidebar: HWND?
+    private var solarSourceLabel: HWND?
+    private var solarSource = ""
     private var setupHeading: HWND?
     private let wallpaper = WindowsWallpaper()
     private var backdropChoice: HWND?
@@ -159,7 +162,11 @@ final class WindowsPreferences {
         for page in Page.allCases.dropFirst() {
             guard navigate(page) else { return false }
         }
-        guard let choice = backdropChoice, let preview = backdropPreview,
+        guard let location = GetDlgItem(detailed, Command.solarInput.rawValue),
+              let ip = GetDlgItem(detailed, Command.solarIP.rawValue) else { return false }
+        _ = wide("Hong Kong") { SetWindowTextW(location, $0) }
+        _ = SendMessageW(ip, UINT(BM_SETCHECK), WPARAM(BST_CHECKED), 0)
+        guard navigate(.general), let choice = backdropChoice, let preview = backdropPreview,
               let motion = GetDlgItem(detailed, Command.wallpaperMotion.rawValue),
               let context = GetDC(preview) else { return false }
         let paints = smokeWallpapers(choice: choice, preview: preview, context: context)
@@ -171,7 +178,9 @@ final class WindowsPreferences {
               selection(restored) == 1, saved == nil else { return false }
         _ = SendMessageW(detailed, UINT(WM_COMMAND), WPARAM(Command.save.rawValue), 0)
         guard !isOpen, saved?.breakBackgroundStyle == .auroraWave, saved?.windowsBreakBackgroundMotionEnabled == false,
-              saved?.customBreakImageFilename == defaults.customBreakImageFilename else { return false }
+              saved?.customBreakImageFilename == defaults.customBreakImageFilename,
+              saved?.solarCoordinates == SolarSchedule.lookupBuiltInCity("Hong Kong", language: defaults.language.resolved()),
+              saved?.windowsSolarIPFallbackEnabled == true else { return false }
         saved = nil
         guard show(settings: defaults, owner: owner, visible: false, onSave: { saved = $0 }),
               let canceled = window else { return false }
@@ -223,6 +232,8 @@ final class WindowsPreferences {
             placements.removeAll()
             fields.removeAll()
             sidebar = nil
+            solarSourceLabel = nil
+            solarSource = ""
             setupHeading = nil
             backdropChoice = nil
             backdropPreview = nil
@@ -360,6 +371,7 @@ final class WindowsPreferences {
     }
 
     private func buildPage() -> Bool {
+        solarSourceLabel = nil
         let old = controls.filter { $0 != sidebar }
         controls.removeAll { $0 != sidebar }
         placements.removeAll { $0.control != sidebar }
@@ -387,7 +399,8 @@ final class WindowsPreferences {
             let names = [tr("Focus rhythm", "专注节律"), tr("Blink and idle", "眨眼与离席"),
                          tr("Break policy", "休息策略"), tr("Eye shield", "护眼滤镜"),
                          tr("Wake-up schedule", "起床时间计划"), tr("Timed and solar", "定时与日出日落"),
-                         tr("App exclusions", "应用白名单"), tr("Display and general", "显示与常规")]
+                         tr("App exclusions", "应用白名单"), tr("Display and general", "显示与常规"),
+                         tr("Solar location", "日出日落位置")]
             for name in names {
                 let result = wide(name) { SendMessageW(control, UINT(LB_ADDSTRING), 0, LPARAM(Int(bitPattern: $0))) }
                 if result < 0 { return false }
@@ -403,6 +416,7 @@ final class WindowsPreferences {
         case .timed: timedPage()
         case .exclusions: exclusionsPage()
         case .general: generalPage()
+        case .solar: solarPage()
         }
         if let step = setupStep, step > 0 {
             _ = create("BUTTON", tr("Back", "上一步"), DWORD(WS_TABSTOP | BS_PUSHBUTTON),
@@ -545,6 +559,7 @@ final class WindowsPreferences {
     }
 
     private func edit(_ title: String, initial: String, rows: Int32 = 1, requiredChoice: Int? = nil,
+                      id: Command? = nil,
                       apply: @escaping (inout LumenSettings, String) throws -> Void) {
         let multiline = rows > 1
         defer { row += rows }
@@ -553,7 +568,7 @@ final class WindowsPreferences {
         let style = multiline ? DWORD(ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL) : DWORD(ES_AUTOHSCROLL)
         guard let control = create("EDIT", initial, DWORD(WS_TABSTOP) | style,
                                    x: multiline ? 16 : 250, y: multiline ? row + 1 : row,
-                                   width: multiline ? -16 : 136, height: multiline ? 48 : 24,
+                                   width: multiline ? -16 : 136, height: multiline ? 48 : 24, id: id?.rawValue,
                                    extended: DWORD(WS_EX_CLIENTEDGE)) else { return }
         fields.append(Field(control: control, requiredChoice: requiredChoice) { next in
             let count = GetWindowTextLengthW(control)
@@ -750,6 +765,40 @@ final class WindowsPreferences {
         number(tr("Bedtime transition (hours)", "睡前过渡（小时）"), \.wakeUpAnchorSchedule.transitionHours, 0...24)
         scheduleColors(\.wakeUpAnchorSchedule.dayKelvin, \.wakeUpAnchorSchedule.dayBrightness,
                        \.wakeUpAnchorSchedule.nightKelvin, \.wakeUpAnchorSchedule.nightBrightness)
+    }
+
+    func updateSolarSource(_ text: String) {
+        guard text != solarSource else { return }
+        solarSource = text
+        if let label = solarSourceLabel { _ = wide(text) { SetWindowTextW(label, $0) } }
+    }
+
+    private func solarPage() {
+        solarSourceLabel = create("STATIC", solarSource, DWORD(SS_NOPREFIX),
+                                  x: 16, y: row, width: -16, height: 24)
+        row += 1
+        let coords = draft.solarCoordinates
+        let initial = coords.map { $0.label ?? "\($0.latitude), \($0.longitude)" } ?? ""
+        let resolvedLanguage = language
+        let invalid = tr("Enter a supported city or valid latitude, longitude.", "请输入内置城市名或有效的纬度、经度。")
+        edit(tr("City or latitude, longitude", "城市或纬度、经度"), initial: initial, id: .solarInput) { next, text in
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                next.solarCoordinates = nil
+            } else if let pair = SolarSchedule.parseCoordinates(text) {
+                next.solarCoordinates = SolarCoordinates(latitude: pair.latitude, longitude: pair.longitude)
+            } else if let city = SolarSchedule.lookupBuiltInCity(text, language: resolvedLanguage) {
+                next.solarCoordinates = city
+            } else {
+                throw FieldError(message: invalid)
+            }
+        }
+        note(tr("City lookup is offline. Clear the field to use Windows location.",
+                "城市查询离线完成。清空输入可使用 Windows 定位。"))
+        toggle(tr("Allow approximate IP location as a fallback", "允许使用 IP 粗略定位作为后备"), \.windowsSolarIPFallbackEnabled, id: .solarIP)
+        note(tr("When Windows location is unavailable, GeoJS receives your public IP.",
+                "Windows 定位不可用时，GeoJS 会收到你的公网 IP。"))
+        note(tr("Proxy or automatic proxy detection enabled? Fixed times are used instead.",
+                "如果启用了代理或自动代理检测，将使用固定时间。"))
     }
 
     private func timedPage() {

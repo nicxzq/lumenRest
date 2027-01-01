@@ -134,6 +134,7 @@ public struct LumenSettings: Codable, Equatable {
 
     public var useSolarSchedule: Bool?
     public var solarCoordinates: SolarCoordinates?
+    public var windowsSolarIPFallbackEnabled: Bool
     public var eyeShieldConfig: EyeShieldConfig
     public var preset: RhythmPreset
     public var blinkConfig: BlinkConfig
@@ -188,9 +189,11 @@ public struct LumenSettings: Codable, Equatable {
         customBreakImageFilename: String? = nil,
         windowsBreakBackgroundMotionEnabled: Bool = true,
         solarCoordinates: SolarCoordinates? = nil,
+        windowsSolarIPFallbackEnabled: Bool = false,
         parentLock: ParentLockConfig = ParentLockConfig()
     ) {
         self.solarCoordinates = solarCoordinates
+        self.windowsSolarIPFallbackEnabled = windowsSolarIPFallbackEnabled
         self.eyeShieldConfig = eyeShieldConfig
         self.preset = preset
         self.blinkConfig = blinkConfig
@@ -217,6 +220,7 @@ public struct LumenSettings: Codable, Equatable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         useSolarSchedule = try values.decodeIfPresent(Bool.self, forKey: .useSolarSchedule)
         solarCoordinates = try values.decodeIfPresent(SolarCoordinates.self, forKey: .solarCoordinates)
+        windowsSolarIPFallbackEnabled = try values.decodeIfPresent(Bool.self, forKey: .windowsSolarIPFallbackEnabled) ?? false
         let defaults = LumenSettings()
         eyeShieldConfig = try values.decodeIfPresent(EyeShieldConfig.self, forKey: .eyeShieldConfig) ?? defaults.eyeShieldConfig
         preset = try values.decodeIfPresent(RhythmPreset.self, forKey: .preset) ?? defaults.preset

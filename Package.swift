@@ -13,7 +13,7 @@ let package = Package(
         .target(name: "LumenCore"),
         .executableTarget(name: "CoreChecks", dependencies: ["LumenCore"]),
         .target(name: "LumenWindowsAudio", linkerSettings: [.linkedLibrary("ole32"), .linkedLibrary("advapi32")]),
-        .target(name: "LumenWindowsLocation", linkerSettings: [.linkedLibrary("runtimeobject")]),
+        .target(name: "LumenWindowsLocation", linkerSettings: [.linkedLibrary("runtimeobject"), .linkedLibrary("winhttp")]),
         .target(name: "LumenWindowsImages", linkerSettings: [
             .linkedLibrary("ole32"), .linkedLibrary("windowscodecs"), .linkedLibrary("gdi32"),
             .linkedLibrary("user32")
