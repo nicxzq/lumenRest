@@ -950,12 +950,15 @@ do {
     // Saved solarCoordinates round-trip & legacy JSON compatibility
     var withCoords = settings
     withCoords.solarCoordinates = SolarCoordinates(latitude: 28.2282, longitude: 112.9388, label: "长沙")
+    withCoords.windowsSolarIPFallbackEnabled = true
     let coordsJSON = try JSONEncoder().encode(withCoords)
     let decodedWithCoords = try JSONDecoder().decode(LumenSettings.self, from: coordsJSON)
     check(decodedWithCoords.solarCoordinates == withCoords.solarCoordinates,
           "solarCoordinates round-trips through JSON")
     let legacyJSON = Data("{\"useSolarSchedule\":true}".utf8)
     let decodedLegacy = try JSONDecoder().decode(LumenSettings.self, from: legacyJSON)
+    check(decodedWithCoords.windowsSolarIPFallbackEnabled && !decodedLegacy.windowsSolarIPFallbackEnabled,
+          "Windows IP fallback opt-in persists and defaults off in legacy settings")
     check(decodedLegacy.solarCoordinates == nil,
           "Legacy settings JSON without solarCoordinates decodes as nil")
 } catch {
@@ -998,13 +1001,15 @@ func testParentLockAndKeepAlive() {
     do {
         var cfg = ParentLockConfig(isEnabled: true, authMethod: .pinOrSystemAuth, lockBreakEscape: true, keepAliveOnForceQuit: true)
         _ = cfg.setPin("1357")
-        let settings = LumenSettings(parentLock: cfg)
+        let settings = LumenSettings(parentLock: cfg, windowsCrashRestartEnabled: true)
         let encoded = try JSONEncoder().encode(settings)
         let decoded = try JSONDecoder().decode(LumenSettings.self, from: encoded)
+        check(decoded.windowsCrashRestartEnabled, "Windows crash restart opt-in persists")
         check(decoded.parentLock == cfg && decoded.parentLock.verifyPin("1357"),
               "LumenSettings round-trips ParentLockConfig")
 
         let legacySettings = try JSONDecoder().decode(LumenSettings.self, from: Data("{}".utf8))
+        check(!legacySettings.windowsCrashRestartEnabled, "Windows crash restart is disabled in legacy settings")
         check(legacySettings.parentLock == ParentLockConfig(),
               "Legacy settings JSON defaults ParentLockConfig")
 

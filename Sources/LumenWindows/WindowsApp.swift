@@ -1,6 +1,7 @@
 import Foundation
 import LumenCore
 import LumenWindowsImages
+import LumenWindowsSystem
 import WinSDK
 
 let trayWindowClass = "LumenRest.Tray"
@@ -23,10 +24,16 @@ private func trackPopupMenuCommand(_ menu: HMENU, _ flags: UINT, _ x: Int32, _ y
 }
 
 final class WindowsApp {
-    let clock = SessionClock()
+    let clock: SessionClock
     let rest: RestWindows
     private let store: SessionStore
     private let launchSmoke: Bool
+    private let parentPIN = WindowsParentPIN()
+    private let crashRestartEligibleAt: Double
+    private var crashRestartRegistered = false
+    private var crashRestartFailed = false
+    private var protectedBreakStage = 0
+    private var breakGeneration = 0
     private let sensors = WindowsSensors()
     private let meetingSensor = WindowsMeetingSensor()
     private let nightLight = WindowsNightLight()
@@ -55,7 +62,9 @@ final class WindowsApp {
     private var disconnected = false
     private var meeting = false
     private var colorReset = false
-    private var solarTimesAvailable = false
+    private let solarLocation = WindowsSolarLocation()
+    private var solarSource = WindowsSolarLocation.Source.disabled
+    private var solarTimes: (sunrise: Int, sunset: Int)?
     private var displayRefreshAt: Double?
     private var menuOpen = false
     private var lastEscape = -Double.infinity
@@ -68,8 +77,12 @@ final class WindowsApp {
     private var zh: Bool { settings.language.resolved() == .zhHans }
 
     init(instance: HINSTANCE, launchSmoke: Bool = false) {
+        let clock = SessionClock()
+        self.clock = clock
         self.instance = instance
         self.launchSmoke = launchSmoke
+        crashRestartEligibleAt = CommandLine.arguments.contains("--crash-restarted")
+            ? clock.monotonicSeconds + 300 : -.infinity
         if launchSmoke {
             let directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("LumenRest-Smoke-\(UUID().uuidString)", isDirectory: true)
@@ -118,7 +131,8 @@ final class WindowsApp {
             guard SetTimer(window, 1, 250, nil) != 0,
                   let rawIcon = lumen_windows_create_tray_icon(0.5),
                   let icon = HICON(bitPattern: Int(bitPattern: rawIcon)) else { return false }
-            return DestroyIcon(icon) && preferencesWindow.runSmoke(owner: window)
+            return DestroyIcon(icon) && lumen_windows_pin_smoke(UnsafeMutableRawPointer(window))
+                && preferencesWindow.runSmoke(owner: window)
         }
         updateSolarLocation()
         do { eyeShield.calibrations = try store.loadDisplayCalibrations() }
@@ -132,7 +146,12 @@ final class WindowsApp {
     }
 
     func stop() {
-        if !launchSmoke { WindowsSolarLocation.shared.setEnabled(false) }
+        parentPIN.cancel()
+        if crashRestartRegistered {
+            _ = lumen_windows_set_crash_restart(false)
+            crashRestartRegistered = false
+        }
+        solarLocation.configure(enabled: false, manual: nil, allowIP: false, now: 0)
         if !launchSmoke { preferencesWindow.close() }
         eyeShield.restore()
         rest.close()
@@ -154,6 +173,7 @@ final class WindowsApp {
 
     func tick() {
         let now = clock.monotonicSeconds
+        updateCrashRestart(at: now)
         if !suspended {
             let mediaCaptureActive = meetingSensor.isMeetingCaptureActive(at: now)
             snapshot = sensors.sample(settings: settings, meeting: meeting || mediaCaptureActive, now: now)
@@ -178,6 +198,7 @@ final class WindowsApp {
         sensors.clearKeyboard()
         lastEscape = -.infinity
         if suspended {
+            parentPIN.cancel()
             engine.handleSystemLockOrSleep()
             saveStats()
         } else {
@@ -191,7 +212,11 @@ final class WindowsApp {
         guard !suspended else { return }
         let now = clock.monotonicSeconds
         guard sensors.receiveKeyboard(parameter, at: now), !menuOpen,
-              case .onBreak(_, _, _, _, .skippable) = engine.phase else { return }
+              case .onBreak(_, _, _, _, .skippable) = engine.phase, !parentPIN.prompting else { return }
+        if rest.interactivePanelIsCloaked {
+            lastEscape = -.infinity
+            return
+        }
         if now - lastEscape <= 0.5 {
             handle(.skip)
         } else {
@@ -200,7 +225,10 @@ final class WindowsApp {
     }
 
     func reset(suspendColor: Bool = false) {
-        if suspendColor { colorReset = true }
+        if suspendColor {
+            parentPIN.cancel()
+            colorReset = true
+        }
         engine.reset()
         lastEscape = -.infinity
         render()
@@ -243,6 +271,13 @@ final class WindowsApp {
     private func handle(_ action: RestAction, held: Double = 0) {
         guard !suspended else { return }
         switch action {
+        case .skip, .finish, .snoozeMinute, .snoozeFive:
+            let generation = breakGeneration
+            guard authorizeProtectedAction(), generation == breakGeneration, !suspended else { return }
+        case .start, .lock, .escape:
+            break
+        }
+        switch action {
         case .start:
             if case .onBreak = engine.phase { return }
             if case .preBreak(let kind, _, _) = engine.phase { engine.startBreakNow(kind: kind) }
@@ -263,6 +298,7 @@ final class WindowsApp {
         case .lock:
             if !LockWorkStation() { report(tr("Unable to lock Windows", "无法锁定 Windows")) }
         case .escape:
+            parentPIN.cancel()
             guard engine.emergencyEscapeBreak(heldSeconds: held) else { return }
             engine.handleSystemUnlockOrWake()
         }
@@ -292,6 +328,17 @@ final class WindowsApp {
     }
 
     private func render(rebuild: Bool = false) {
+        let stage: Int
+        switch engine.phase {
+        case .preBreak: stage = 1
+        case .onBreak: stage = 2
+        default: stage = 0
+        }
+        if stage != protectedBreakStage {
+            protectedBreakStage = stage
+            breakGeneration += 1
+        }
+        updateSolarSchedule()
         updateEyeShield(rebuild: rebuild)
         updateTray()
         guard !suspended else { rest.close(); return }
@@ -385,7 +432,7 @@ final class WindowsApp {
         if rebuild { eyeShield.restore() }
         let date = clock.currentDate
         let calendar = clock.calendar
-        let model = EyeShieldModel(config: effectiveEyeShieldConfig(at: date, calendar: calendar))
+        let model = EyeShieldModel(config: effectiveEyeShieldConfig())
         eyeShield.apply(model.evaluate(at: date, calendar: calendar))
     }
 
@@ -395,21 +442,22 @@ final class WindowsApp {
     }
 
     private func updateSolarLocation() {
-        WindowsSolarLocation.shared.setEnabled(usesSolarSchedule && settings.eyeShieldConfig.isEnabled)
-        if !usesSolarSchedule || !settings.eyeShieldConfig.isEnabled { solarTimesAvailable = false }
+        solarLocation.configure(enabled: !launchSmoke && usesSolarSchedule && settings.eyeShieldConfig.isEnabled,
+                                manual: settings.solarCoordinates, allowIP: settings.windowsSolarIPFallbackEnabled,
+                                now: clock.monotonicSeconds)
     }
 
-    private func effectiveEyeShieldConfig(at date: Date, calendar: Calendar) -> EyeShieldConfig {
+    private func updateSolarSchedule() {
+        (solarTimes, solarSource) = solarLocation.resolve(at: clock.currentDate, calendar: clock.calendar,
+                                                           now: clock.monotonicSeconds, active: !suspended)
+        if preferencesWindow.isOpen {
+            preferencesWindow.updateSolarSource(solarSource.label(in: settings.language.resolved()))
+        }
+    }
+
+    private func effectiveEyeShieldConfig() -> EyeShieldConfig {
         var config = settings.eyeShieldConfig
-        guard usesSolarSchedule, config.isEnabled else { return config }
-        let savedTimes: (sunrise: Int, sunset: Int)? = {
-            guard let coords = settings.solarCoordinates, coords.isValid else { return nil }
-            return SolarSchedule.times(at: date, calendar: calendar,
-                                       latitude: coords.latitude, longitude: coords.longitude)
-        }()
-        let times = savedTimes ?? WindowsSolarLocation.shared.times(at: date, calendar: calendar)
-        solarTimesAvailable = times != nil
-        if let times = times {
+        if let times = solarTimes, usesSolarSchedule, config.isEnabled {
             var schedule = settings.timedSchedule
             schedule.nightStartMinute = times.sunset
             schedule.nightEndMinute = times.sunrise
@@ -502,7 +550,7 @@ final class WindowsApp {
     }
 
     private func showPreferences(guidedSetup: Bool = false) {
-        guard canEditSettings else { return }
+        guard canEditSettings, preferencesWindow.isOpen || authorizeProtectedAction() else { return }
         if case .onBreak = engine.phase { return }
         let original = settings
         var draft = original
@@ -519,7 +567,8 @@ final class WindowsApp {
             }
             try self.commitSettings(updated)
         }
-        if !opened { report(tr("Could not open settings", "无法打开设置窗口")) }
+        if opened { preferencesWindow.updateSolarSource(solarSource.label(in: settings.language.resolved())) }
+        else { report(tr("Could not open settings", "无法打开设置窗口")) }
     }
 
     func trayEvent(_ location: WPARAM, _ parameter: LPARAM) {
@@ -542,7 +591,7 @@ final class WindowsApp {
     }
 
     func showMenu(at point: POINT) {
-        guard !menuOpen, let window = window, let menu = CreatePopupMenu() else { return }
+        guard !menuOpen, !parentPIN.prompting, let window = window, let menu = CreatePopupMenu() else { return }
         menuOpen = true
         defer {
             menuOpen = false
@@ -550,22 +599,33 @@ final class WindowsApp {
             _ = PostMessageW(window, UINT(WM_NULL), 0, 0)
         }
         var commands: [() -> Void] = []
-        func item(_ parent: HMENU, _ label: String, enabled: Bool = true, checked: Bool = false,
+        var protectedMenus: Set<HMENU> = []
+        func item(_ parent: HMENU, _ label: String, enabled: Bool = true, checked: Bool = false, pinRequired: Bool = false,
                   action: (() -> Void)? = nil) {
             let flags = UINT(MF_STRING) | (enabled && action != nil ? 0 : UINT(MF_GRAYED))
                 | (checked ? UINT(MF_CHECKED) : 0)
             let id = action == nil ? 0 : commands.count + 1
-            if let action = action { commands.append(action) }
+            if let action = action {
+                let requiresAuth = pinRequired || protectedMenus.contains(parent)
+                commands.append { [weak self] in
+                    guard let self = self else { return }
+                    let generation = self.breakGeneration
+                    if requiresAuth && (!self.authorizeProtectedAction() || generation != self.breakGeneration) { return }
+                    action()
+                }
+            }
             _ = wide(label) { AppendMenuW(parent, flags, UINT_PTR(id), $0) }
         }
-        func submenu(_ label: String, parent: HMENU? = nil) -> HMENU? {
+        func submenu(_ label: String, parent: HMENU? = nil, pinRequired: Bool = false) -> HMENU? {
             guard let child = CreatePopupMenu() else { return nil }
             let result = wide(label) { AppendMenuW(parent ?? menu, UINT(MF_POPUP), UINT_PTR(UInt(bitPattern: child)), $0) }
             guard result else { DestroyMenu(child); return nil }
+            if pinRequired || protectedMenus.contains(parent ?? menu) { protectedMenus.insert(child) }
             return child
         }
 
         item(menu, status)
+        if let notice = activeNotice { item(menu, notice) }
         if !settings.hasCompletedOnboarding {
             item(menu, tr("Get started", "开始使用"), enabled: canEditSettings) {
                 self.showPreferences(guidedSetup: true)
@@ -589,6 +649,9 @@ final class WindowsApp {
             item(menu, tr("Eye shield unavailable on \(skipped) display(s)", "有 \(skipped) 块屏幕无法应用护眼滤镜"))
         default:
             break
+        }
+        if crashRestartFailed {
+            item(menu, tr("Windows crash restart registration could not be changed", "无法修改 Windows 崩溃重启注册"))
         }
         if !rawInputAvailable { item(menu, tr("Keyboard timing unavailable", "键盘计时不可用")) }
         if notifications == nil { item(menu, tr("Lock notifications unavailable", "锁屏通知不可用")) }
@@ -615,19 +678,19 @@ final class WindowsApp {
                 self.render()
             }
         } else {
-            item(menu, tr("Pause for one hour", "暂停一小时"), enabled: !suspended && !resting) {
+            item(menu, tr("Pause for one hour", "暂停一小时"), enabled: !suspended && !resting, pinRequired: true) {
                 self.engine.pause(durationSeconds: 3600)
                 self.render()
             }
         }
-        item(menu, tr("Meeting mode", "会议模式"), enabled: !suspended, checked: meeting) {
+        item(menu, tr("Meeting mode", "会议模式"), enabled: !suspended, checked: meeting, pinRequired: true) {
             self.meeting.toggle()
             self.tick()
         }
         item(menu, tr("Open preferences", "打开偏好设置"), enabled: canEditSettings && !resting) {
             self.showPreferences()
         }
-        if let preferences = submenu(tr("Settings", "设置")) {
+        if let preferences = submenu(tr("Settings", "设置"), pinRequired: true) {
             let editable = canEditSettings && !resting && !preferencesWindow.isOpen
             item(preferences, tr("Eye shield", "护眼滤镜"), enabled: editable,
                  checked: settings.eyeShieldConfig.isEnabled && !colorReset) {
@@ -637,7 +700,7 @@ final class WindowsApp {
                 self.render()
             }
             if let color = submenu(tr("Color and brightness", "色温与亮度"), parent: preferences) {
-                var displayConfig = effectiveEyeShieldConfig(at: clock.currentDate, calendar: clock.calendar)
+                var displayConfig = effectiveEyeShieldConfig()
                 displayConfig.isEnabled = true
                 if case .manual = displayConfig.mode { displayConfig.darkRoomCouplingEnabled = false }
                 let reading = EyeShieldModel(config: displayConfig)
@@ -665,8 +728,8 @@ final class WindowsApp {
                         $0.applyEyeShieldScheduleKind(3, fallbackManual: (reading.kelvin, reading.brightness))
                     }
                 }
-                if usesSolarSchedule && settings.eyeShieldConfig.isEnabled && !solarTimesAvailable {
-                    item(color, tr("Using fixed times until a solar schedule is available", "日出日落时间不可用时沿用固定时段"))
+                if usesSolarSchedule && settings.eyeShieldConfig.isEnabled {
+                    item(color, solarSource.label(in: settings.language.resolved()))
                 }
                 item(color, tr("Wake-up anchor", "起床时间锚定"), enabled: editable, checked: !manual && !scheduled) {
                     self.changeSettings {
@@ -802,8 +865,8 @@ final class WindowsApp {
                 self.report(self.tr("Could not open the mail app", "无法打开邮件应用"))
             }
         }
-        item(menu, tr("Reset current round", "重置本轮"), enabled: !resting) { self.reset() }
-        item(menu, tr("Quit LumenRest", "退出 LumenRest")) { PostQuitMessage(0) }
+        item(menu, tr("Reset current round", "重置本轮"), enabled: !resting, pinRequired: true) { self.reset() }
+        item(menu, tr("Quit LumenRest", "退出 LumenRest")) { self.requestQuit() }
         SetForegroundWindow(window)
         let selected = trackPopupMenuCommand(menu, UINT(TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON),
                                       point.x, point.y, 0, window, nil)
@@ -812,6 +875,39 @@ final class WindowsApp {
         }
         var data = trayData(window)
         if trayAdded { Shell_NotifyIconW(DWORD(NIM_SETFOCUS), &data) }
+    }
+
+    func requestQuit() {
+        if authorizeProtectedAction() { PostQuitMessage(0) }
+    }
+
+    private func authorizeProtectedAction() -> Bool {
+        guard settings.parentLock.isEnabled, settings.parentLock.hasPinConfigured else { return true }
+        guard !suspended, let window = window, !parentPIN.prompting else { return false }
+        let config = settings.parentLock
+        switch parentPIN.authenticate(config, owner: window, chinese: zh, now: { self.clock.monotonicSeconds }) {
+        case .approved:
+            return !suspended && config == settings.parentLock
+        case .cancelled:
+            return false
+        case .wrongPIN:
+            report(tr("Incorrect parent PIN", "家长 PIN 不正确"))
+        case .coolingDown:
+            report(tr("Try the parent PIN again in 30 seconds", "请在 30 秒后重试家长 PIN"))
+        }
+        return false
+    }
+
+    private func updateCrashRestart(at now: Double) {
+        guard !launchSmoke else { return }
+        let shouldRegister = settings.windowsCrashRestartEnabled && now >= crashRestartEligibleAt
+        guard shouldRegister != crashRestartRegistered, !crashRestartFailed else { return }
+        if lumen_windows_set_crash_restart(shouldRegister) {
+            crashRestartRegistered = shouldRegister
+        } else {
+            crashRestartFailed = true
+            report(tr("Could not change Windows crash restart registration", "无法修改 Windows 崩溃重启注册"))
+        }
     }
 
     private func languageName(_ language: AppLanguage) -> String {
@@ -825,6 +921,8 @@ final class WindowsApp {
     private func apply(_ updated: LumenSettings) {
         let old = settings
         settings = updated
+        if old.windowsCrashRestartEnabled != updated.windowsCrashRestartEnabled { crashRestartFailed = false }
+        updateCrashRestart(at: clock.monotonicSeconds)
         updateSolarLocation()
         if old.preset != updated.preset { engine.setPreset(updated.preset) }
         engine.blinkConfig = updated.blinkConfig
@@ -852,14 +950,34 @@ final class WindowsApp {
         if startupChanged && !WindowsStartup.setEnabled(updated.launchAtLogin) {
             throw settingsError(tr("Could not change sign-in startup", "无法修改登录启动设置"))
         }
+        let oldRegistration = crashRestartRegistered
+        let restartChanged = updated.windowsCrashRestartEnabled != settings.windowsCrashRestartEnabled
         do {
-            try store.saveSettings(updated)
-        } catch {
-            if startupChanged && !WindowsStartup.setEnabled(wasEnabled) {
-                throw settingsError(tr("Settings could not be saved and the startup change could not be reverted.",
-                                       "无法保存设置，登录启动更改也无法撤销。"))
+            if restartChanged {
+                let shouldRegister = updated.windowsCrashRestartEnabled && clock.monotonicSeconds >= crashRestartEligibleAt
+                if shouldRegister != oldRegistration {
+                    guard lumen_windows_set_crash_restart(shouldRegister) else {
+                        throw settingsError(tr("Could not change Windows crash restart registration",
+                                               "无法修改 Windows 崩溃重启注册"))
+                    }
+                    crashRestartRegistered = shouldRegister
+                }
             }
-            throw settingsError(tr("Could not save settings", "无法保存设置"))
+            do { try store.saveSettings(updated) }
+            catch { throw settingsError(tr("Could not save settings", "无法保存设置")) }
+        } catch {
+            let startupRestored = !startupChanged || WindowsStartup.setEnabled(wasEnabled)
+            var restartRestored = true
+            if crashRestartRegistered != oldRegistration {
+                restartRestored = lumen_windows_set_crash_restart(oldRegistration)
+                if restartRestored { crashRestartRegistered = oldRegistration }
+                else { crashRestartFailed = true }
+            }
+            guard startupRestored, restartRestored else {
+                throw settingsError(tr("Settings could not be saved and a Windows registration change could not be reverted.",
+                                       "无法保存设置，且有一项 Windows 注册更改无法撤销。"))
+            }
+            throw error
         }
         storageIssue = nil
         apply(updated)

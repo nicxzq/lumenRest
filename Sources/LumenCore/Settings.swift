@@ -134,6 +134,7 @@ public struct LumenSettings: Codable, Equatable {
 
     public var useSolarSchedule: Bool?
     public var solarCoordinates: SolarCoordinates?
+    public var windowsSolarIPFallbackEnabled: Bool
     public var eyeShieldConfig: EyeShieldConfig
     public var preset: RhythmPreset
     public var blinkConfig: BlinkConfig
@@ -152,6 +153,7 @@ public struct LumenSettings: Codable, Equatable {
     public var customBreakImageFilename: String?
     public var windowsBreakBackgroundMotionEnabled: Bool
     public var parentLock: ParentLockConfig
+    public var windowsCrashRestartEnabled: Bool
     public var wakeUpAnchorSchedule: WakeUpAnchorSchedule {
         didSet {
             if case .wakeUpAnchor = eyeShieldConfig.mode {
@@ -188,9 +190,12 @@ public struct LumenSettings: Codable, Equatable {
         customBreakImageFilename: String? = nil,
         windowsBreakBackgroundMotionEnabled: Bool = true,
         solarCoordinates: SolarCoordinates? = nil,
-        parentLock: ParentLockConfig = ParentLockConfig()
+        windowsSolarIPFallbackEnabled: Bool = false,
+        parentLock: ParentLockConfig = ParentLockConfig(),
+        windowsCrashRestartEnabled: Bool = false
     ) {
         self.solarCoordinates = solarCoordinates
+        self.windowsSolarIPFallbackEnabled = windowsSolarIPFallbackEnabled
         self.eyeShieldConfig = eyeShieldConfig
         self.preset = preset
         self.blinkConfig = blinkConfig
@@ -211,12 +216,14 @@ public struct LumenSettings: Codable, Equatable {
         self.customBreakImageFilename = customBreakImageFilename
         self.windowsBreakBackgroundMotionEnabled = windowsBreakBackgroundMotionEnabled
         self.parentLock = parentLock
+        self.windowsCrashRestartEnabled = windowsCrashRestartEnabled
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         useSolarSchedule = try values.decodeIfPresent(Bool.self, forKey: .useSolarSchedule)
         solarCoordinates = try values.decodeIfPresent(SolarCoordinates.self, forKey: .solarCoordinates)
+        windowsSolarIPFallbackEnabled = try values.decodeIfPresent(Bool.self, forKey: .windowsSolarIPFallbackEnabled) ?? false
         let defaults = LumenSettings()
         eyeShieldConfig = try values.decodeIfPresent(EyeShieldConfig.self, forKey: .eyeShieldConfig) ?? defaults.eyeShieldConfig
         preset = try values.decodeIfPresent(RhythmPreset.self, forKey: .preset) ?? defaults.preset
@@ -238,6 +245,7 @@ public struct LumenSettings: Codable, Equatable {
             ?? defaults.windowsBreakBackgroundMotionEnabled
         parentLock = try values.decodeIfPresent(ParentLockConfig.self, forKey: .parentLock)
             ?? defaults.parentLock
+        windowsCrashRestartEnabled = try values.decodeIfPresent(Bool.self, forKey: .windowsCrashRestartEnabled) ?? false
         if values.contains(.hasCompletedOnboarding) {
             hasCompletedOnboarding = try values.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)
                 ?? defaults.hasCompletedOnboarding
