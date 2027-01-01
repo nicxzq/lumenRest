@@ -1001,13 +1001,15 @@ func testParentLockAndKeepAlive() {
     do {
         var cfg = ParentLockConfig(isEnabled: true, authMethod: .pinOrSystemAuth, lockBreakEscape: true, keepAliveOnForceQuit: true)
         _ = cfg.setPin("1357")
-        let settings = LumenSettings(parentLock: cfg)
+        let settings = LumenSettings(parentLock: cfg, windowsCrashRestartEnabled: true)
         let encoded = try JSONEncoder().encode(settings)
         let decoded = try JSONDecoder().decode(LumenSettings.self, from: encoded)
+        check(decoded.windowsCrashRestartEnabled, "Windows crash restart opt-in persists")
         check(decoded.parentLock == cfg && decoded.parentLock.verifyPin("1357"),
               "LumenSettings round-trips ParentLockConfig")
 
         let legacySettings = try JSONDecoder().decode(LumenSettings.self, from: Data("{}".utf8))
+        check(!legacySettings.windowsCrashRestartEnabled, "Windows crash restart is disabled in legacy settings")
         check(legacySettings.parentLock == ParentLockConfig(),
               "Legacy settings JSON defaults ParentLockConfig")
 

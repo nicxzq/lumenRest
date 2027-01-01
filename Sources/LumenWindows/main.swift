@@ -60,7 +60,7 @@ let trayProcedure: WNDPROC = { window, message, wParam, lParam in
             PostQuitMessage(0)
         }
     case UInt32(WM_CLOSE):
-        PostQuitMessage(0)
+        app.requestQuit()
     default:
         return DefWindowProcW(window, message, wParam, lParam)
     }

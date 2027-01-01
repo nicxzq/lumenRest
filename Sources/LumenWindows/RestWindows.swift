@@ -1,5 +1,6 @@
 import Foundation
 import LumenCore
+import LumenWindowsSystem
 import LumenWindowsImages
 import WinSDK
 
@@ -61,6 +62,11 @@ final class RestWindows {
 
     var trayActions: [(RestAction, String)] {
         content?.actions.filter { $0.0 != .escape } ?? []
+    }
+
+    var interactivePanelIsCloaked: Bool {
+        guard let panel = panels.first(where: { $0.interactive }) else { return false }
+        return lumen_windows_is_window_cloaked(UnsafeMutableRawPointer(panel.window))
     }
 
     func owns(_ window: HWND) -> Bool {

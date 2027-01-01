@@ -21,11 +21,11 @@ private let preferencesProcedure: WNDPROC = { window, message, wParam, lParam in
 /// Retain one instance in the app and call its methods on the Win32 message thread.
 final class WindowsPreferences {
     private enum Page: Int, CaseIterable {
-        case rhythm, reminders, breakPolicy, eyeShield, wakeUp, timed, exclusions, general, solar
+        case rhythm, reminders, breakPolicy, eyeShield, wakeUp, timed, exclusions, general, solar, protection
     }
 
     private enum Command: Int32 {
-        case solarInput = 104, solarIP = 105
+        case solarInput = 104, solarIP = 105, pin = 106, confirmPin = 107, parentLock = 108, crashRestart = 109
         case save = 1, cancel = 2, sidebar = 100, back = 101, wallpaperPreview = 102, wallpaperMotion = 103
     }
 
@@ -162,10 +162,18 @@ final class WindowsPreferences {
         for page in Page.allCases.dropFirst() {
             guard navigate(page) else { return false }
         }
-        guard let location = GetDlgItem(detailed, Command.solarInput.rawValue),
+        guard navigate(.solar), let location = GetDlgItem(detailed, Command.solarInput.rawValue),
               let ip = GetDlgItem(detailed, Command.solarIP.rawValue) else { return false }
         _ = wide("Hong Kong") { SetWindowTextW(location, $0) }
         _ = SendMessageW(ip, UINT(BM_SETCHECK), WPARAM(BST_CHECKED), 0)
+        guard navigate(.protection),
+              let pin = GetDlgItem(detailed, Command.pin.rawValue),
+              let confirm = GetDlgItem(detailed, Command.confirmPin.rawValue),
+              let parentLock = GetDlgItem(detailed, Command.parentLock.rawValue),
+              let restart = GetDlgItem(detailed, Command.crashRestart.rawValue) else { return false }
+        _ = wide("1357") { SetWindowTextW(pin, $0) && SetWindowTextW(confirm, $0) }
+        _ = SendMessageW(parentLock, UINT(BM_SETCHECK), WPARAM(BST_CHECKED), 0)
+        _ = SendMessageW(restart, UINT(BM_SETCHECK), WPARAM(BST_CHECKED), 0)
         guard navigate(.general), let choice = backdropChoice, let preview = backdropPreview,
               let motion = GetDlgItem(detailed, Command.wallpaperMotion.rawValue),
               let context = GetDC(preview) else { return false }
@@ -180,7 +188,8 @@ final class WindowsPreferences {
         guard !isOpen, saved?.breakBackgroundStyle == .auroraWave, saved?.windowsBreakBackgroundMotionEnabled == false,
               saved?.customBreakImageFilename == defaults.customBreakImageFilename,
               saved?.solarCoordinates == SolarSchedule.lookupBuiltInCity("Hong Kong", language: defaults.language.resolved()),
-              saved?.windowsSolarIPFallbackEnabled == true else { return false }
+              saved?.windowsSolarIPFallbackEnabled == true, saved?.windowsCrashRestartEnabled == true,
+              saved?.parentLock.isEnabled == true, saved?.parentLock.verifyPin("1357") == true else { return false }
         saved = nil
         guard show(settings: defaults, owner: owner, visible: false, onSave: { saved = $0 }),
               let canceled = window else { return false }
@@ -400,7 +409,7 @@ final class WindowsPreferences {
                          tr("Break policy", "休息策略"), tr("Eye shield", "护眼滤镜"),
                          tr("Wake-up schedule", "起床时间计划"), tr("Timed and solar", "定时与日出日落"),
                          tr("App exclusions", "应用白名单"), tr("Display and general", "显示与常规"),
-                         tr("Solar location", "日出日落位置")]
+                         tr("Solar location", "日出日落位置"), tr("Parent PIN and recovery", "家长 PIN 与恢复")]
             for name in names {
                 let result = wide(name) { SendMessageW(control, UINT(LB_ADDSTRING), 0, LPARAM(Int(bitPattern: $0))) }
                 if result < 0 { return false }
@@ -417,6 +426,7 @@ final class WindowsPreferences {
         case .exclusions: exclusionsPage()
         case .general: generalPage()
         case .solar: solarPage()
+        case .protection: protectionPage()
         }
         if let step = setupStep, step > 0 {
             _ = create("BUTTON", tr("Back", "上一步"), DWORD(WS_TABSTOP | BS_PUSHBUTTON),
@@ -765,6 +775,50 @@ final class WindowsPreferences {
         number(tr("Bedtime transition (hours)", "睡前过渡（小时）"), \.wakeUpAnchorSchedule.transitionHours, 0...24)
         scheduleColors(\.wakeUpAnchorSchedule.dayKelvin, \.wakeUpAnchorSchedule.dayBrightness,
                        \.wakeUpAnchorSchedule.nightKelvin, \.wakeUpAnchorSchedule.nightBrightness)
+    }
+
+    private func protectionPage() {
+        toggle(tr("Require a parent PIN", "要求家长 PIN"), \.parentLock.isEnabled, id: .parentLock)
+        func password(_ title: String, id: Command) -> HWND? {
+            label(title, y: row)
+            defer { row += 1 }
+            guard let control = create("EDIT", "", DWORD(WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL),
+                                       x: 250, y: row, width: 136, height: 24, id: id.rawValue,
+                                       extended: DWORD(WS_EX_CLIENTEDGE)) else { return nil }
+            // Allow one extra character so overlong paste is rejected instead of silently truncated to a valid PIN.
+            _ = SendMessageW(control, UINT(EM_SETLIMITTEXT), WPARAM(9), 0)
+            return control
+        }
+        guard let pin = password(tr("New PIN (4–8 digits)", "新 PIN（4–8 位数字）"), id: .pin),
+              let confirmation = password(tr("Confirm new PIN", "确认新 PIN"), id: .confirmPin) else { return }
+        let invalid = tr("Enter the same 4–8 digit PIN in both fields.", "请在两个输入框中填写相同的 4–8 位数字 PIN。")
+        let missing = tr("Set a PIN before enabling protection.", "请先设置 PIN，再开启保护。")
+        fields.append(Field(control: pin, requiredChoice: nil) { next in
+            func read(_ control: HWND) -> String {
+                var buffer = [WCHAR](repeating: 0, count: 10)
+                let length = buffer.withUnsafeMutableBufferPointer { GetWindowTextW(control, $0.baseAddress, 10) }
+                return String(decoding: buffer.prefix(Int(length)), as: UTF16.self)
+            }
+            let value = read(pin)
+            let repeated = read(confirmation)
+            if !value.isEmpty || !repeated.isEmpty {
+                guard value == repeated, next.parentLock.setPin(value) else { throw FieldError(message: invalid) }
+                next.parentLock.authMethod = .pinOnly
+                next.parentLock.lockBreakEscape = true
+            }
+            if next.parentLock.isEnabled {
+                guard next.parentLock.hasPinConfigured else { throw FieldError(message: missing) }
+                next.parentLock.authMethod = .pinOnly
+            }
+        })
+        note(tr("Leave both fields blank to keep the existing PIN.",
+                "两个输入框留空可保留现有 PIN。"))
+        note(tr("Emergency exit and Windows shortcuts stay available.",
+                "应急退出和 Windows 系统快捷键始终可用。"))
+        toggle(tr("Offer to restart after a crash", "崩溃后由 Windows 提供重启选项"),
+               \.windowsCrashRestartEnabled, id: .crashRestart)
+        note(tr("Windows Error Reporting may prompt to restart LumenRest.",
+                "Windows 错误报告可能会提示重新启动 LumenRest。"))
     }
 
     func updateSolarSource(_ text: String) {

@@ -153,6 +153,7 @@ public struct LumenSettings: Codable, Equatable {
     public var customBreakImageFilename: String?
     public var windowsBreakBackgroundMotionEnabled: Bool
     public var parentLock: ParentLockConfig
+    public var windowsCrashRestartEnabled: Bool
     public var wakeUpAnchorSchedule: WakeUpAnchorSchedule {
         didSet {
             if case .wakeUpAnchor = eyeShieldConfig.mode {
@@ -190,7 +191,8 @@ public struct LumenSettings: Codable, Equatable {
         windowsBreakBackgroundMotionEnabled: Bool = true,
         solarCoordinates: SolarCoordinates? = nil,
         windowsSolarIPFallbackEnabled: Bool = false,
-        parentLock: ParentLockConfig = ParentLockConfig()
+        parentLock: ParentLockConfig = ParentLockConfig(),
+        windowsCrashRestartEnabled: Bool = false
     ) {
         self.solarCoordinates = solarCoordinates
         self.windowsSolarIPFallbackEnabled = windowsSolarIPFallbackEnabled
@@ -214,6 +216,7 @@ public struct LumenSettings: Codable, Equatable {
         self.customBreakImageFilename = customBreakImageFilename
         self.windowsBreakBackgroundMotionEnabled = windowsBreakBackgroundMotionEnabled
         self.parentLock = parentLock
+        self.windowsCrashRestartEnabled = windowsCrashRestartEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -242,6 +245,7 @@ public struct LumenSettings: Codable, Equatable {
             ?? defaults.windowsBreakBackgroundMotionEnabled
         parentLock = try values.decodeIfPresent(ParentLockConfig.self, forKey: .parentLock)
             ?? defaults.parentLock
+        windowsCrashRestartEnabled = try values.decodeIfPresent(Bool.self, forKey: .windowsCrashRestartEnabled) ?? false
         if values.contains(.hasCompletedOnboarding) {
             hasCompletedOnboarding = try values.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)
                 ?? defaults.hasCompletedOnboarding
